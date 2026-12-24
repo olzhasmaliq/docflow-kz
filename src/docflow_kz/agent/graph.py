@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import hashlib
 import time
 import uuid
 from typing import Any, TypedDict
 
+from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 
 from docflow_kz.agent.llm import LLMFailClosedError, review_redacted_document
@@ -60,15 +62,54 @@ class PipelineState(TypedDict, total=False):
 
 def _extract_node(state: PipelineState) -> dict[str, Any]:
     started = time.perf_counter()
-    extracted = extract_pdf_bytes(state["pdf_bytes"], filename=state["filename"])
-    parsed = parse_structured_invoice(extracted)
-    duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
-
+    pdf_bytes = state["pdf_bytes"]
+    filename = state["filename"]
     trace = list(state.get("tool_trace", []))
+    findings = list(state.get("findings", []))
+
+    try:
+        extracted = extract_pdf_bytes(pdf_bytes, filename=filename)
+        parsed = parse_structured_invoice(extracted)
+    except Exception as exc:
+        duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        sha256 = hashlib.sha256(pdf_bytes).hexdigest()
+        fallback_doc = ExtractedDocument(
+            filename=filename,
+            sha256=sha256,
+            page_count=0,
+            full_text="",
+            pages=[],
+        )
+        trace.append(
+            ToolTraceEntry(
+                tool="extract_pdf_and_parse",
+                args={"filename": filename, "bytes": len(pdf_bytes)},
+                ok=False,
+                duration_ms=duration_ms,
+                summary=f"fail_closed: {type(exc).__name__}: {exc}",
+            )
+        )
+        findings.append(
+            Finding(
+                code="PDF_EXTRACT_ERROR",
+                severity=Severity.CRITICAL,
+                message=f"Could not parse PDF safely ({type(exc).__name__}); failing closed.",
+            )
+        )
+        return {
+            "extracted": fallback_doc,
+            "parsed": None,
+            "status": DocumentStatus.FAILED_CLOSED,
+            "recommended_action": "reject",
+            "findings": findings,
+            "tool_trace": trace,
+        }
+
+    duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
     trace.append(
         ToolTraceEntry(
             tool="extract_pdf_and_parse",
-            args={"filename": state["filename"], "pages": extracted.page_count},
+            args={"filename": filename, "pages": extracted.page_count},
             ok=True,
             duration_ms=duration_ms,
             summary=(
@@ -82,6 +123,12 @@ def _extract_node(state: PipelineState) -> dict[str, Any]:
         "parsed": parsed,
         "tool_trace": trace,
     }
+
+
+def _route_after_extract(state: PipelineState) -> str:
+    if state.get("status") == DocumentStatus.FAILED_CLOSED:
+        return "finalize_node"
+    return "security_node"
 
 
 def _security_node(state: PipelineState) -> dict[str, Any]:
@@ -365,6 +412,9 @@ def _finalize_node(state: PipelineState) -> dict[str, Any]:
     }
 
 
+_CHECKPOINTER = MemorySaver()
+
+
 def _build_graph() -> Any:
     workflow = StateGraph(PipelineState)
     workflow.add_node("extract_node", _extract_node)
@@ -374,7 +424,14 @@ def _build_graph() -> Any:
     workflow.add_node("finalize_node", _finalize_node)
 
     workflow.add_edge(START, "extract_node")
-    workflow.add_edge("extract_node", "security_node")
+    workflow.add_conditional_edges(
+        "extract_node",
+        _route_after_extract,
+        {
+            "security_node": "security_node",
+            "finalize_node": "finalize_node",
+        },
+    )
     workflow.add_conditional_edges(
         "security_node",
         _route_after_security,
@@ -386,10 +443,26 @@ def _build_graph() -> Any:
     workflow.add_edge("block_node", "finalize_node")
     workflow.add_edge("verify_node", "finalize_node")
     workflow.add_edge("finalize_node", END)
-    return workflow.compile()
+    return workflow.compile(checkpointer=_CHECKPOINTER)
 
 
 _PIPELINE_GRAPH = _build_graph()
+
+
+def get_checkpoint_state(document_id: str) -> dict[str, Any] | None:
+    """Return persisted LangGraph checkpoint summary for a document thread."""
+    snapshot = _PIPELINE_GRAPH.get_state({"configurable": {"thread_id": document_id}})
+    if not snapshot or not snapshot.values:
+        return None
+    vals = snapshot.values
+    return {
+        "thread_id": document_id,
+        "checkpoint_id": snapshot.config.get("configurable", {}).get("checkpoint_id"),
+        "next_nodes": list(snapshot.next),
+        "status": str(vals.get("status", "")),
+        "recommended_action": vals.get("recommended_action"),
+        "tool_steps": len(vals.get("tool_trace", [])),
+    }
 
 
 def _default_model_for_provider(provider: str) -> str:
@@ -411,8 +484,9 @@ async def run_document_pipeline(
     active_db_url = db_url or settings.database_url
     started = time.perf_counter()
 
+    doc_id = str(uuid.uuid4())
     initial_state: PipelineState = {
-        "document_id": str(uuid.uuid4()),
+        "document_id": doc_id,
         "filename": filename,
         "pdf_bytes": pdf_bytes,
         "db_url": active_db_url,
@@ -427,7 +501,10 @@ async def run_document_pipeline(
         "started_at": started,
     }
 
-    final_state = await _PIPELINE_GRAPH.ainvoke(initial_state)
+    final_state = await _PIPELINE_GRAPH.ainvoke(
+        initial_state,
+        config={"configurable": {"thread_id": doc_id}},
+    )
     total_latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
     extracted = final_state["extracted"]
 

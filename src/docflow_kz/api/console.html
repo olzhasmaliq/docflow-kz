@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>DocFlow-KZ · Auditable Document Agent</title>
+  <style>
+    :root {
+      --bg: #0d0708; --card: #140a0b; --tile: #1c0e10; --border: #2e1a1c;
+      --text: #fbf3ec; --muted: #a98f8b; --accent: #e1141a; --bright: #ff5a5e;
+      --ok: #2ecc71; --warn: #f1c40f;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; padding: 28px 20px; background: var(--bg); color: var(--text);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    .wrap { max-width: 1080px; margin: 0 auto; }
+    .hdr {
+      display: flex; justify-content: space-between; align-items: center;
+      padding: 18px 22px; background: var(--card); border: 1px solid var(--border);
+      border-radius: 14px; margin-bottom: 18px;
+    }
+    .title { font-size: 18px; font-weight: 700; display: flex; align-items: center; gap: 10px; }
+    .dot { width: 12px; height: 12px; border-radius: 3px; background: var(--bright); }
+    .sub { font-size: 12px; color: var(--muted); }
+    .grid { display: grid; grid-template-columns: 360px 1fr; gap: 18px; }
+    @media (max-width: 840px) { .grid { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 14px; padding: 18px;
+    }
+    .cmd { font-size: 12px; color: var(--muted); margin-bottom: 12px; }
+    .drop {
+      display: block; border: 1.5px dashed var(--border); background: var(--tile);
+      border-radius: 12px; padding: 26px 16px; text-align: center; cursor: pointer;
+    }
+    .drop:hover { border-color: var(--accent); }
+    .btn {
+      background: var(--accent); color: #fff; border: 0; border-radius: 8px;
+      padding: 10px 16px; font-family: inherit; font-weight: 700; cursor: pointer;
+    }
+    .btn:disabled { opacity: .45; cursor: not-allowed; }
+    .btn-ghost { background: var(--tile); color: var(--text); border: 1px solid var(--border); }
+    .badge {
+      display: inline-block; padding: 4px 10px; border-radius: 6px; font-size: 11px;
+      font-weight: 700; text-transform: uppercase; border: 1px solid var(--border);
+    }
+    .b-ok { background: #102a1a; color: var(--ok); border-color: #1f5c37; }
+    .b-bad { background: #2c0d10; color: var(--bright); border-color: #6b141a; }
+    .b-warn { background: #2a210d; color: var(--warn); border-color: #5c4917; }
+    .finding {
+      padding: 10px 12px; background: var(--tile); border: 1px solid var(--border);
+      border-radius: 8px; margin-bottom: 8px; font-size: 12.5px;
+    }
+    .cite { color: var(--muted); font-size: 11.5px; margin-top: 4px; }
+    .trace { font-size: 11.5px; color: var(--muted); margin-top: 6px; }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-top: 12px; }
+    .item {
+      padding: 10px; border-radius: 8px; background: var(--tile); border: 1px solid var(--border);
+      margin-top: 8px; cursor: pointer; font-size: 12px;
+    }
+    .item:hover { border-color: var(--accent); }
+    .disclaimer { font-size: 11px; color: var(--muted); margin-top: 14px; }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hdr">
+    <div>
+      <div class="title"><span class="dot"></span>DocFlow-KZ · Approval Console</div>
+      <div class="sub">LangGraph + FastMCP + KZ PII Redaction + EN/RU/KZ Injection Shield</div>
+    </div>
+    <a href="/docs" class="btn btn-ghost" style="text-decoration:none;font-size:12px">OpenAPI /docs</a>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <div class="cmd">$ POST /documents/ingest</div>
+      <label class="drop" id="dropZone">
+        <input type="file" id="fileInput" accept=".pdf" style="display:none" />
+        <div style="font-weight:700;margin-bottom:6px">Drop synthetic KZ/RU PDF here</div>
+        <div class="sub">АВР, invoice, or contract (synthetic data only)</div>
+      </label>
+      <div class="row">
+        <button class="btn" id="uploadBtn" disabled>Run Audit Pipeline</button>
+        <span class="sub" id="fileLabel">No file selected</span>
+      </div>
+      <div class="disclaimer">
+        Synthetic data demo only. Do not upload real IIN/IBAN or confidential contracts.
+      </div>
+      <div class="cmd" style="margin-top:20px">$ GET /documents (recent)</div>
+      <div id="recentList" class="sub">Loading...</div>
+    </div>
+
+    <div class="card" id="detailPane">
+      <div class="cmd">$ inspect --audit-record</div>
+      <div class="sub">Upload a synthetic PDF or select a recent audit record to inspect findings,
+      exact page/line citations, tool traces, and human-in-the-loop approval controls.</div>
+    </div>
+  </div>
+</div>
+
+<script>
+let selectedFile = null;
+const fileInput = document.getElementById('fileInput');
+const uploadBtn = document.getElementById('uploadBtn');
+const fileLabel = document.getElementById('fileLabel');
+const detailPane = document.getElementById('detailPane');
+const recentList = document.getElementById('recentList');
+
+fileInput.addEventListener('change', (e) => {
+  selectedFile = e.target.files[0] || null;
+  fileLabel.textContent = selectedFile ? selectedFile.name : 'No file selected';
+  uploadBtn.disabled = !selectedFile;
+});
+
+function badgeClass(status) {
+  if (status === 'approved') return 'b-ok';
+  if (status === 'blocked_security' || status === 'rejected' || status === 'failed_closed') return 'b-bad';
+  return 'b-warn';
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+}
+
+function renderDetail(rec) {
+  const blocked = rec.status === 'blocked_security' || rec.status === 'failed_closed';
+  const findingsHtml = (rec.findings || []).length
+    ? rec.findings.map(f => `
+      <div class="finding">
+        <span class="badge ${f.severity === 'critical' ? 'b-bad' : 'b-warn'}">${esc(f.code)}</span>
+        <div style="margin-top:6px">${esc(f.message)}</div>
+        ${f.citation ? `<div class="cite">p.${f.citation.page}:L${f.citation.line} — "${esc(f.citation.quote)}"</div>` : ''}
+      </div>`).join('')
+    : '<div class="finding"><span class="badge b-ok">CLEAN</span> No policy or math issues detected.</div>';
+
+  const traceHtml = (rec.tool_trace || []).map(t =>
+    `<div class="trace">• <b>${esc(t.tool)}</b> [${t.ok ? 'OK' : 'FAIL'}] (${t.duration_ms}ms) — ${esc(t.summary)}</div>`
+  ).join('');
+
+  detailPane.innerHTML = `
+    <div class="cmd">$ audit ${esc(rec.filename)} · sha256:${esc(rec.sha256.slice(0,12))}</div>
+    <div class="row" style="margin-top:0;margin-bottom:14px">
+      <span class="badge ${badgeClass(rec.status)}">${esc(rec.status)}</span>
+      <span class="badge">rec: ${esc(rec.recommended_action)}</span>
+      <span class="badge">pii masked: ${rec.pii_masked_count}</span>
+      <span class="badge">${esc(rec.provider)} · ${rec.latency_ms}ms</span>
+    </div>
+    ${rec.vendor_check ? `<div class="sub" style="margin-bottom:8px">Vendor BIN <b>${esc(rec.vendor_check.bin)}</b>: ${esc(rec.vendor_check.legal_name || 'Unknown')} (${esc(rec.vendor_check.status)})</div>` : ''}
+    ${rec.math_check ? `<div class="sub" style="margin-bottom:12px">Decimal Math: <b>${rec.math_check.passed ? 'PASSED' : 'FAILED'}</b> · Grand Total: ${esc(rec.math_check.computed_grand_total)} KZT</div>` : ''}
+    <div class="cmd">Findings & Citations</div>
+    ${findingsHtml}
+    <div class="row">
+      <button class="btn" onclick="decide('${rec.document_id}','approve')" ${blocked ? 'disabled' : ''}>Approve</button>
+      <button class="btn btn-ghost" onclick="decide('${rec.document_id}','reject')">Reject</button>
+      ${blocked ? '<span class="sub">Fail-closed: approval locked (HTTP 409)</span>' : ''}
+    </div>
+    ${rec.reviewer_note ? `<div class="sub" style="margin-top:10px">Decision note: ${esc(rec.reviewer_note)}</div>` : ''}
+    <div class="cmd" style="margin-top:18px">Tool Execution Trace</div>
+    ${traceHtml}
+  `;
+}
+
+async function decide(id, decision) {
+  const res = await fetch(`/approvals/${id}/decide`, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({decision, reviewer: 'web_reviewer', note: 'Reviewed via console'})
+  });
+  const data = await res.json();
+  if (!res.ok) { alert(data.detail || 'Action blocked'); return; }
+  renderDetail(data);
+  loadRecent();
+}
+
+uploadBtn.addEventListener('click', async () => {
+  if (!selectedFile) return;
+  uploadBtn.disabled = true;
+  uploadBtn.textContent = 'Auditing...';
+  const fd = new FormData();
+  fd.append('file', selectedFile);
+  const res = await fetch('/documents/ingest', { method: 'POST', body: fd });
+  const data = await res.json();
+  uploadBtn.textContent = 'Run Audit Pipeline';
+  uploadBtn.disabled = false;
+  if (!res.ok) { alert(data.detail || 'Upload failed'); return; }
+  renderDetail(data);
+  loadRecent();
+});
+
+async function loadRecent() {
+  const res = await fetch('/documents');
+  const list = await res.json();
+  if (!list.length) { recentList.textContent = 'No documents audited yet.'; return; }
+  recentList.innerHTML = list.slice(0, 8).map(r => `
+    <div class="item" onclick='loadOne("${r.document_id}")'>
+      <div style="display:flex;justify-content:space-between;gap:8px">
+        <b>${esc(r.filename)}</b>
+        <span class="badge ${badgeClass(r.status)}">${esc(r.status)}</span>
+      </div>
+      <div class="sub" style="margin-top:4px">${r.latency_ms}ms · rec: ${esc(r.recommended_action)}</div>
+    </div>`).join('');
+}
+
+async function loadOne(id) {
+  const res = await fetch(`/documents/${id}`);
+  if (res.ok) renderDetail(await res.json());
+}
+loadRecent();
+</script>
+</body>
+</html>

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import math
 import re
+from collections import Counter
 from decimal import ROUND_HALF_UP, Decimal
 
 from fastmcp import FastMCP
 from sqlalchemy import func, select
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import OperationalError, ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from docflow_kz.config import settings
@@ -22,6 +24,7 @@ from docflow_kz.schemas import (
 MONEY_QUANT = Decimal("0.01")
 MATH_TOLERANCE = Decimal("0.05")
 TOKEN_RE = re.compile(r"\w+", flags=re.UNICODE)
+RRF_K = 60
 
 
 def _round_money(value: Decimal) -> Decimal:
@@ -115,7 +118,7 @@ async def _ensure_seeded(db_url: str, table_model: type[VendorRow] | type[Policy
         async with session_factory() as session:
             count = await session.scalar(select(func.count()).select_from(table_model))
             needs_seed = (count or 0) == 0
-    except OperationalError:
+    except (OperationalError, ProgrammingError):
         needs_seed = True
     finally:
         await engine.dispose()
@@ -156,8 +159,27 @@ async def lookup_vendor_bin(bin_code: str, db_url: str | None = None) -> VendorL
         await engine.dispose()
 
 
-def _tokenize(text: str) -> set[str]:
-    return {tok.lower() for tok in TOKEN_RE.findall(text) if len(tok) >= 2}
+def _tokenize(text: str) -> list[str]:
+    return [tok.lower() for tok in TOKEN_RE.findall(text) if len(tok) >= 2]
+
+
+def _char_ngrams(text: str, n: int = 3) -> Counter[str]:
+    cleaned = re.sub(r"\s+", " ", text.lower()).strip()
+    if len(cleaned) < n:
+        return Counter([cleaned]) if cleaned else Counter()
+    return Counter(cleaned[i : i + n] for i in range(len(cleaned) - n + 1))
+
+
+def _cosine_similarity(a: Counter[str], b: Counter[str]) -> float:
+    if not a or not b:
+        return 0.0
+    common = set(a.keys()) & set(b.keys())
+    if not common:
+        return 0.0
+    dot = sum(a[k] * b[k] for k in common)
+    norm_a = math.sqrt(sum(v * v for v in a.values()))
+    norm_b = math.sqrt(sum(v * v for v in b.values()))
+    return dot / (norm_a * norm_b) if norm_a and norm_b else 0.0
 
 
 async def search_policy_clauses(
@@ -165,11 +187,13 @@ async def search_policy_clauses(
     top_k: int = 3,
     db_url: str | None = None,
 ) -> list[dict[str, str]]:
-    """Retrieve top_k relevant corporate policy clauses via deterministic token overlap."""
+    """Hybrid retrieval (lexical token overlap + char 3-gram cosine) fused via RRF."""
     resolved_url = db_url or settings.database_url
     await _ensure_seeded(resolved_url, PolicyClauseRow)
 
-    query_tokens = _tokenize(query)
+    query_tokens = set(_tokenize(query))
+    query_vec = _char_ngrams(query, n=3)
+
     engine = create_async_engine_for_url(resolved_url)
     session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     try:
@@ -179,22 +203,43 @@ async def search_policy_clauses(
     finally:
         await engine.dispose()
 
-    scored: list[tuple[int, PolicyClauseRow]] = []
-    for row in rows:
-        doc_tokens = _tokenize(f"{row.title} {row.body} {row.keywords}")
-        overlap = len(query_tokens & doc_tokens)
-        scored.append((overlap, row))
+    if not rows:
+        return []
 
-    scored.sort(key=lambda item: (-item[0], item[1].id))
+    lexical_scores: list[tuple[float, str]] = []
+    dense_scores: list[tuple[float, str]] = []
+    row_by_id = {row.id: row for row in rows}
+
+    for row in rows:
+        corpus = f"{row.title} {row.body} {row.keywords}"
+        doc_tokens = set(_tokenize(corpus))
+        lex = float(len(query_tokens & doc_tokens))
+        cos = _cosine_similarity(query_vec, _char_ngrams(corpus, n=3))
+        lexical_scores.append((lex, row.id))
+        dense_scores.append((cos, row.id))
+
+    lexical_scores.sort(key=lambda item: (-item[0], item[1]))
+    dense_scores.sort(key=lambda item: (-item[0], item[1]))
+
+    rrf: dict[str, float] = {row.id: 0.0 for row in rows}
+    for rank, (score, doc_id) in enumerate(lexical_scores, start=1):
+        if score > 0:
+            rrf[doc_id] += 1.0 / (RRF_K + rank)
+    for rank, (score, doc_id) in enumerate(dense_scores, start=1):
+        if score > 0:
+            rrf[doc_id] += 1.0 / (RRF_K + rank)
+
+    ranked_ids = sorted(rrf.keys(), key=lambda doc_id: (-rrf[doc_id], doc_id))
     limit = max(0, top_k)
     return [
         {
-            "id": row.id,
-            "title": row.title,
-            "body": row.body,
-            "keywords": row.keywords,
+            "id": row_by_id[doc_id].id,
+            "title": row_by_id[doc_id].title,
+            "body": row_by_id[doc_id].body,
+            "keywords": row_by_id[doc_id].keywords,
+            "rrf_score": f"{rrf[doc_id]:.4f}",
         }
-        for _, row in scored[:limit]
+        for doc_id in ranked_ids[:limit]
     ]
 
 
@@ -220,7 +265,7 @@ def tool_verify_invoice_math(
 
 @mcp.tool()
 async def tool_search_policy_clauses(query: str, top_k: int = 3) -> list[dict[str, str]]:
-    """Read-only token-overlap search across KZ corporate accounting and compliance policies."""
+    """Read-only hybrid RRF search across KZ corporate accounting and compliance policies."""
     return await search_policy_clauses(query=query, top_k=top_k)
 
 

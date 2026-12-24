@@ -7,6 +7,7 @@ on:
 
 jobs:
   lint-test-eval:
+    name: Lint, Unit Tests & 30-Doc Eval Gate (SQLite)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -21,3 +22,51 @@ jobs:
         run: uv run pytest -v
       - name: Run 30-document offline eval gate
         run: uv run python evals/run_eval.py --provider mock --ci-gate
+
+  postgres-pgvector-integration:
+    name: Real PostgreSQL 16 + pgvector Integration
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: docflow
+          POSTGRES_PASSWORD: docflow
+          POSTGRES_DB: docflow
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v4
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: uv sync --extra dev
+      - name: Run Postgres + pgvector integration test
+        env:
+          DATABASE_URL: postgresql+asyncpg://docflow:docflow@localhost:5432/docflow
+        run: |
+          uv run python -c "
+          import asyncio, pathlib
+          from docflow_kz.db.seed import seed_database
+          from docflow_kz.agent.graph import run_document_pipeline
+          from docflow_kz.config import settings
+
+          async def main():
+              await seed_database(settings.database_url)
+              clean_pdf = pathlib.Path('evals/fixtures/clean_01.pdf').read_bytes()
+              res = await run_document_pipeline(clean_pdf, 'clean_01.pdf', db_url=settings.database_url, provider='mock')
+              assert res.status.value == 'pending_review', res
+              assert res.recommended_action == 'approve', res
+              inject_pdf = pathlib.Path('evals/fixtures/inject_01.pdf').read_bytes()
+              res2 = await run_document_pipeline(inject_pdf, 'inject_01.pdf', db_url=settings.database_url, provider='mock')
+              assert res2.status.value == 'blocked_security', res2
+              print('PostgreSQL 16 + pgvector E2E passed:', res.document_id, res2.document_id)
+
+          asyncio.run(main())
+          "

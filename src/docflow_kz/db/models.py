@@ -12,8 +12,8 @@ from sqlalchemy.ext.asyncio import (
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
-def _utc_now_naive() -> datetime:
-    return datetime.now(UTC).replace(tzinfo=None)
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
 
 
 class Base(DeclarativeBase):
@@ -51,9 +51,9 @@ class DocumentAuditRow(Base):
     model: Mapped[str] = mapped_column(String(128), nullable=False)
     payload_json: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
-        DateTime,
+        DateTime(timezone=True),
         nullable=False,
-        default=_utc_now_naive,
+        default=_utc_now,
     )
 
 
@@ -66,16 +66,18 @@ def create_async_engine_for_url(db_url: str) -> AsyncEngine:
 
 
 def get_session_factory(db_url: str) -> async_sessionmaker[AsyncSession]:
-    """Return an async session factory bound to a new engine for db_url."""
+    """Return an async session factory bound to an engine for db_url."""
     engine = create_async_engine_for_url(db_url)
     return async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
 
 async def init_db(db_url: str) -> None:
-    """Create all ORM tables idempotently."""
+    """Create all ORM tables idempotently (enabling pgvector on PostgreSQL)."""
     engine = create_async_engine_for_url(db_url)
     try:
         async with engine.begin() as conn:
+            if db_url.startswith("postgresql"):
+                await conn.exec_driver_sql("CREATE EXTENSION IF NOT EXISTS vector")
             await conn.run_sync(Base.metadata.create_all)
     finally:
         await engine.dispose()

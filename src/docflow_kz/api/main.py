@@ -4,9 +4,11 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.responses import HTMLResponse
 from sqlalchemy import desc, select
 
-from docflow_kz.agent.graph import run_document_pipeline
+from docflow_kz.agent.graph import get_checkpoint_state, run_document_pipeline
+from docflow_kz.api.ui import REVIEWER_UI_HTML
 from docflow_kz.config import settings
 from docflow_kz.db.models import DocumentAuditRow, get_session_factory
 from docflow_kz.db.seed import seed_database
@@ -37,6 +39,10 @@ def create_app(db_url: str | None = None, provider: str | None = None) -> FastAP
         ),
         lifespan=lifespan,
     )
+
+    @application.get("/", response_class=HTMLResponse, include_in_schema=False)
+    async def reviewer_console() -> HTMLResponse:
+        return HTMLResponse(content=REVIEWER_UI_HTML)
 
     @application.get("/health")
     async def health() -> dict[str, str]:
@@ -99,6 +105,13 @@ def create_app(db_url: str | None = None, provider: str | None = None) -> FastAP
         if row is None:
             raise HTTPException(status_code=404, detail="Document not found.")
         return _row_to_record(row)
+
+    @application.get("/documents/{document_id}/checkpoint")
+    async def get_document_checkpoint(document_id: str) -> dict[str, object]:
+        state = get_checkpoint_state(document_id)
+        if state is None:
+            raise HTTPException(status_code=404, detail="Checkpoint not found for document.")
+        return state
 
     @application.post(
         "/approvals/{document_id}/decide",
