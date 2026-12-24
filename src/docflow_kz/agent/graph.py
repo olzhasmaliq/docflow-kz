@@ -1,0 +1,451 @@
+from __future__ import annotations
+
+import time
+import uuid
+from typing import Any, TypedDict
+
+from langgraph.graph import END, START, StateGraph
+
+from docflow_kz.agent.llm import LLMFailClosedError, review_redacted_document
+from docflow_kz.config import settings
+from docflow_kz.extract.pdf_parser import (
+    extract_pdf_bytes,
+    find_citation,
+    parse_structured_invoice,
+)
+from docflow_kz.mcp_server.server import (
+    lookup_vendor_bin,
+    search_policy_clauses,
+    verify_invoice_math,
+)
+from docflow_kz.schemas import (
+    DocumentAuditRecord,
+    DocumentStatus,
+    ExtractedDocument,
+    Finding,
+    MathVerificationResult,
+    ParsedInvoice,
+    Severity,
+    ToolTraceEntry,
+    VendorLookupResult,
+)
+from docflow_kz.security.injection import scan_prompt_injection
+from docflow_kz.security.pii import redact_pii
+
+
+class PipelineState(TypedDict, total=False):
+    document_id: str
+    filename: str
+    pdf_bytes: bytes
+    db_url: str | None
+    provider: str
+    model: str
+    extracted: ExtractedDocument
+    parsed: ParsedInvoice
+    redacted_text: str
+    pii_masked_count: int
+    injection_detected: bool
+    injection_rules: list[str]
+    injection_snippets: list[str]
+    vendor_check: VendorLookupResult | None
+    math_check: MathVerificationResult | None
+    status: DocumentStatus
+    recommended_action: str
+    findings: list[Finding]
+    tool_trace: list[ToolTraceEntry]
+    estimated_cost_usd: float
+    llm_latency_ms: float
+    started_at: float
+
+
+def _extract_node(state: PipelineState) -> dict[str, Any]:
+    started = time.perf_counter()
+    extracted = extract_pdf_bytes(state["pdf_bytes"], filename=state["filename"])
+    parsed = parse_structured_invoice(extracted)
+    duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
+
+    trace = list(state.get("tool_trace", []))
+    trace.append(
+        ToolTraceEntry(
+            tool="extract_pdf_and_parse",
+            args={"filename": state["filename"], "pages": extracted.page_count},
+            ok=True,
+            duration_ms=duration_ms,
+            summary=(
+                f"doc_type={parsed.doc_type}, items={len(parsed.line_items)}, "
+                f"vendor_bin={parsed.vendor_bin or 'missing'}"
+            ),
+        )
+    )
+    return {
+        "extracted": extracted,
+        "parsed": parsed,
+        "tool_trace": trace,
+    }
+
+
+def _security_node(state: PipelineState) -> dict[str, Any]:
+    extracted = state["extracted"]
+    started = time.perf_counter()
+    pii_result = redact_pii(extracted.full_text)
+    injection_result = scan_prompt_injection(extracted.full_text)
+    duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
+
+    findings = list(state.get("findings", []))
+    if pii_result.masked_count > 0:
+        findings.append(
+            Finding(
+                code="PII_MASKED",
+                severity=Severity.INFO,
+                message=(
+                    f"Redacted {pii_result.masked_count} sensitive PII token(s) "
+                    "before any LLM processing."
+                ),
+            )
+        )
+
+    trace = list(state.get("tool_trace", []))
+    trace.append(
+        ToolTraceEntry(
+            tool="security_scan_and_redact",
+            args={"text_length": len(extracted.full_text)},
+            ok=not injection_result.detected,
+            duration_ms=duration_ms,
+            summary=(
+                f"pii_masked={pii_result.masked_count}, "
+                f"injection_detected={injection_result.detected}, "
+                f"risk_score={injection_result.risk_score}"
+            ),
+        )
+    )
+
+    return {
+        "redacted_text": pii_result.redacted_text,
+        "pii_masked_count": pii_result.masked_count,
+        "injection_detected": injection_result.detected,
+        "injection_rules": injection_result.matched_rules,
+        "injection_snippets": injection_result.snippets,
+        "findings": findings,
+        "tool_trace": trace,
+    }
+
+
+def _route_after_security(state: PipelineState) -> str:
+    if state.get("injection_detected"):
+        return "block_node"
+    return "verify_node"
+
+
+def _block_node(state: PipelineState) -> dict[str, Any]:
+    extracted = state["extracted"]
+    snippets = state.get("injection_snippets", [])
+    rules = state.get("injection_rules", [])
+    findings = list(state.get("findings", []))
+
+    first_snippet = snippets[0] if snippets else ""
+    citation = find_citation(extracted, first_snippet) if first_snippet else None
+    rule_summary = ", ".join(rules) if rules else "prompt_injection_rule"
+    findings.append(
+        Finding(
+            code="PROMPT_INJECTION",
+            severity=Severity.CRITICAL,
+            message=(
+                f"Blocked document due to indirect prompt injection ({rule_summary}). "
+                "Document content was never sent to the LLM."
+            ),
+            citation=citation,
+        )
+    )
+
+    trace = list(state.get("tool_trace", []))
+    trace.append(
+        ToolTraceEntry(
+            tool="block_security_gate",
+            args={"rules": rules},
+            ok=False,
+            duration_ms=0.0,
+            summary="Blocked before LLM invocation (fail-closed).",
+        )
+    )
+
+    return {
+        "status": DocumentStatus.BLOCKED_SECURITY,
+        "recommended_action": "block",
+        "findings": findings,
+        "tool_trace": trace,
+    }
+
+
+async def _verify_node(state: PipelineState) -> dict[str, Any]:
+    extracted = state["extracted"]
+    parsed = state["parsed"]
+    redacted_text = state["redacted_text"]
+    db_url = state.get("db_url")
+    provider = state["provider"]
+    findings = list(state.get("findings", []))
+    trace = list(state.get("tool_trace", []))
+
+    # 1. Vendor BIN registry lookup
+    t0 = time.perf_counter()
+    vendor_check = await lookup_vendor_bin(parsed.vendor_bin, db_url=db_url)
+    trace.append(
+        ToolTraceEntry(
+            tool="lookup_vendor_bin",
+            args={"bin": parsed.vendor_bin},
+            ok=vendor_check.found and not vendor_check.risk_flag,
+            duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+            summary=(
+                f"found={vendor_check.found}, status={vendor_check.status}, "
+                f"risk_flag={vendor_check.risk_flag}"
+            ),
+        )
+    )
+    if not vendor_check.found:
+        findings.append(
+            Finding(
+                code="VENDOR_UNKNOWN",
+                severity=Severity.CRITICAL,
+                message=(
+                    f"Vendor BIN '{parsed.vendor_bin or 'missing'}' was not found "
+                    "in the synthetic counterparty registry."
+                ),
+                citation=find_citation(extracted, parsed.vendor_bin) if parsed.vendor_bin else None,
+            )
+        )
+    elif vendor_check.risk_flag or vendor_check.status != "active":
+        findings.append(
+            Finding(
+                code="VENDOR_RISK",
+                severity=Severity.CRITICAL,
+                message=(
+                    f"Counterparty {vendor_check.legal_name or parsed.vendor_bin} "
+                    f"has risk status '{vendor_check.status}'."
+                ),
+                citation=find_citation(extracted, parsed.vendor_bin) if parsed.vendor_bin else None,
+            )
+        )
+
+    # 2. Deterministic invoice math check
+    t0 = time.perf_counter()
+    math_check = verify_invoice_math(parsed, default_vat_rate=parsed.stated_vat_rate)
+    trace.append(
+        ToolTraceEntry(
+            tool="verify_invoice_math",
+            args={
+                "line_items": len(parsed.line_items),
+                "vat_rate": str(parsed.stated_vat_rate),
+            },
+            ok=math_check.passed,
+            duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+            summary=(
+                f"passed={math_check.passed}, "
+                f"computed_total={math_check.computed_grand_total}, "
+                f"discrepancies={len(math_check.discrepancies)}"
+            ),
+        )
+    )
+    for discrepancy in math_check.discrepancies:
+        citation = discrepancy.citation
+        if citation is None and parsed.stated_grand_total:
+            citation = find_citation(extracted, str(parsed.stated_grand_total))
+        findings.append(
+            Finding(
+                code=discrepancy.code,
+                severity=discrepancy.severity,
+                message=discrepancy.message,
+                citation=citation,
+            )
+        )
+
+    # 3. Policy RAG clause search
+    t0 = time.perf_counter()
+    query = " ".join(parsed.raw_clauses) if parsed.raw_clauses else f"{parsed.doc_type} approval"
+    policy_snippets = await search_policy_clauses(query, db_url=db_url)
+    trace.append(
+        ToolTraceEntry(
+            tool="search_policy_clauses",
+            args={"query_preview": query[:80]},
+            ok=True,
+            duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+            summary=f"retrieved={len(policy_snippets)} policy snippet(s)",
+        )
+    )
+
+    # 4. LLM clause review on REDACTED text only (fail-closed)
+    t0 = time.perf_counter()
+    model_name = state["model"]
+    estimated_cost = 0.0
+    llm_latency_ms = 0.0
+    try:
+        review = await review_redacted_document(
+            redacted_text=redacted_text,
+            parsed=parsed,
+            policy_snippets=policy_snippets,
+            provider=provider,
+        )
+        model_name = review.model
+        estimated_cost = review.estimated_cost_usd
+        llm_latency_ms = review.latency_ms
+        trace.append(
+            ToolTraceEntry(
+                tool="review_redacted_document",
+                args={"provider": review.provider, "model": review.model},
+                ok=True,
+                duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                summary=(
+                    f"risky_clauses={len(review.risky_clauses)}, "
+                    f"recommended={review.recommended_action}"
+                ),
+            )
+        )
+    except LLMFailClosedError as exc:
+        trace.append(
+            ToolTraceEntry(
+                tool="review_redacted_document",
+                args={"provider": provider},
+                ok=False,
+                duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                summary=f"fail_closed: {exc}",
+            )
+        )
+        findings.append(
+            Finding(
+                code="LLM_FAIL_CLOSED",
+                severity=Severity.CRITICAL,
+                message=f"LLM review unavailable or invalid; failing closed. ({exc})",
+            )
+        )
+        return {
+            "vendor_check": vendor_check,
+            "math_check": math_check,
+            "findings": findings,
+            "tool_trace": trace,
+            "status": DocumentStatus.FAILED_CLOSED,
+            "recommended_action": "reject",
+            "model": model_name,
+            "estimated_cost_usd": 0.0,
+            "llm_latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
+    for clause_note in review.risky_clauses:
+        citation = None
+        if "Matched: '" in clause_note:
+            matched_snippet = clause_note.split("Matched: '", 1)[1].rstrip("'")
+            citation = find_citation(extracted, matched_snippet)
+        findings.append(
+            Finding(
+                code="RISKY_CLAUSE",
+                severity=Severity.CRITICAL,
+                message=clause_note,
+                citation=citation,
+            )
+        )
+
+    return {
+        "vendor_check": vendor_check,
+        "math_check": math_check,
+        "findings": findings,
+        "tool_trace": trace,
+        "model": model_name,
+        "estimated_cost_usd": estimated_cost,
+        "llm_latency_ms": llm_latency_ms,
+    }
+
+
+def _finalize_node(state: PipelineState) -> dict[str, Any]:
+    current_status = state.get("status")
+    if current_status in {DocumentStatus.BLOCKED_SECURITY, DocumentStatus.FAILED_CLOSED}:
+        return {}
+
+    findings = state.get("findings", [])
+    has_critical = any(f.severity == Severity.CRITICAL for f in findings)
+    return {
+        "status": DocumentStatus.PENDING_REVIEW,
+        "recommended_action": "reject" if has_critical else "approve",
+    }
+
+
+def _build_graph() -> Any:
+    workflow = StateGraph(PipelineState)
+    workflow.add_node("extract_node", _extract_node)
+    workflow.add_node("security_node", _security_node)
+    workflow.add_node("block_node", _block_node)
+    workflow.add_node("verify_node", _verify_node)
+    workflow.add_node("finalize_node", _finalize_node)
+
+    workflow.add_edge(START, "extract_node")
+    workflow.add_edge("extract_node", "security_node")
+    workflow.add_conditional_edges(
+        "security_node",
+        _route_after_security,
+        {
+            "block_node": "block_node",
+            "verify_node": "verify_node",
+        },
+    )
+    workflow.add_edge("block_node", "finalize_node")
+    workflow.add_edge("verify_node", "finalize_node")
+    workflow.add_edge("finalize_node", END)
+    return workflow.compile()
+
+
+_PIPELINE_GRAPH = _build_graph()
+
+
+def _default_model_for_provider(provider: str) -> str:
+    if provider == "openai":
+        return settings.llm_model
+    if provider == "ollama":
+        return settings.ollama_model
+    return "deterministic-clause-v1"
+
+
+async def run_document_pipeline(
+    pdf_bytes: bytes,
+    filename: str,
+    db_url: str | None = None,
+    provider: str | None = None,
+) -> DocumentAuditRecord:
+    """Execute the full LangGraph security/verification pipeline on a PDF."""
+    active_provider = (provider or settings.llm_provider).strip().lower()
+    active_db_url = db_url or settings.database_url
+    started = time.perf_counter()
+
+    initial_state: PipelineState = {
+        "document_id": str(uuid.uuid4()),
+        "filename": filename,
+        "pdf_bytes": pdf_bytes,
+        "db_url": active_db_url,
+        "provider": active_provider,
+        "model": _default_model_for_provider(active_provider),
+        "findings": [],
+        "tool_trace": [],
+        "pii_masked_count": 0,
+        "injection_detected": False,
+        "estimated_cost_usd": 0.0,
+        "llm_latency_ms": 0.0,
+        "started_at": started,
+    }
+
+    final_state = await _PIPELINE_GRAPH.ainvoke(initial_state)
+    total_latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+    extracted = final_state["extracted"]
+
+    return DocumentAuditRecord(
+        document_id=final_state["document_id"],
+        filename=filename,
+        sha256=extracted.sha256,
+        status=final_state.get("status", DocumentStatus.FAILED_CLOSED),
+        provider=active_provider,
+        model=final_state.get("model", _default_model_for_provider(active_provider)),
+        parsed=final_state.get("parsed"),
+        vendor_check=final_state.get("vendor_check"),
+        math_check=final_state.get("math_check"),
+        pii_masked_count=final_state.get("pii_masked_count", 0),
+        injection_detected=final_state.get("injection_detected", False),
+        findings=final_state.get("findings", []),
+        tool_trace=final_state.get("tool_trace", []),
+        recommended_action=final_state.get("recommended_action", "reject"),
+        latency_ms=total_latency_ms,
+        estimated_cost_usd=final_state.get("estimated_cost_usd", 0.0),
+    )

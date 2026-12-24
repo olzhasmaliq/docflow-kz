@@ -1,0 +1,152 @@
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from sqlalchemy import desc, select
+
+from docflow_kz.agent.graph import run_document_pipeline
+from docflow_kz.config import settings
+from docflow_kz.db.models import DocumentAuditRow, get_session_factory
+from docflow_kz.db.seed import seed_database
+from docflow_kz.schemas import DecisionRequest, DocumentAuditRecord, DocumentStatus
+
+_MAX_LIST_LIMIT = 50
+
+
+def _row_to_record(row: DocumentAuditRow) -> DocumentAuditRecord:
+    return DocumentAuditRecord.model_validate_json(row.payload_json)
+
+
+def create_app(db_url: str | None = None, provider: str | None = None) -> FastAPI:
+    active_db_url = db_url or settings.database_url
+    active_provider = (provider or settings.llm_provider).strip().lower()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        await seed_database(active_db_url)
+        yield
+
+    application = FastAPI(
+        title="DocFlow-KZ Audit API",
+        version="0.1.0",
+        description=(
+            "Auditable on-prem/cloud LangGraph + FastMCP document approval agent "
+            "for Kazakhstan АВР, invoices, and contracts."
+        ),
+        lifespan=lifespan,
+    )
+
+    @application.get("/health")
+    async def health() -> dict[str, str]:
+        return {
+            "status": "ok",
+            "provider": active_provider,
+            "vat_rate": str(settings.default_vat_rate),
+        }
+
+    @application.post("/documents/ingest", response_model=DocumentAuditRecord)
+    async def ingest_document(file: UploadFile = File(...)) -> DocumentAuditRecord:  # noqa: B008
+        filename = file.filename or "upload.pdf"
+        pdf_bytes = await file.read()
+        if not pdf_bytes:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+        record = await run_document_pipeline(
+            pdf_bytes=pdf_bytes,
+            filename=filename,
+            db_url=active_db_url,
+            provider=active_provider,
+        )
+
+        session_factory = get_session_factory(active_db_url)
+        async with session_factory() as session:
+            row = DocumentAuditRow(
+                document_id=record.document_id,
+                filename=record.filename,
+                sha256=record.sha256,
+                status=record.status.value,
+                recommended_action=record.recommended_action,
+                provider=record.provider,
+                model=record.model,
+                payload_json=record.model_dump_json(),
+                created_at=record.created_at,
+            )
+            session.add(row)
+            await session.commit()
+
+        return record
+
+    @application.get("/documents", response_model=list[DocumentAuditRecord])
+    async def list_documents() -> list[DocumentAuditRecord]:
+        session_factory = get_session_factory(active_db_url)
+        async with session_factory() as session:
+            stmt = (
+                select(DocumentAuditRow)
+                .order_by(desc(DocumentAuditRow.created_at))
+                .limit(_MAX_LIST_LIMIT)
+            )
+            result = await session.execute(stmt)
+            rows = result.scalars().all()
+        return [_row_to_record(row) for row in rows]
+
+    @application.get("/documents/{document_id}", response_model=DocumentAuditRecord)
+    async def get_document(document_id: str) -> DocumentAuditRecord:
+        session_factory = get_session_factory(active_db_url)
+        async with session_factory() as session:
+            row = await session.get(DocumentAuditRow, document_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Document not found.")
+        return _row_to_record(row)
+
+    @application.post(
+        "/approvals/{document_id}/decide",
+        response_model=DocumentAuditRecord,
+    )
+    async def decide_document(
+        document_id: str,
+        payload: DecisionRequest,
+    ) -> DocumentAuditRecord:
+        session_factory = get_session_factory(active_db_url)
+        async with session_factory() as session:
+            row = await session.get(DocumentAuditRow, document_id)
+            if row is None:
+                raise HTTPException(status_code=404, detail="Document not found.")
+
+            record = _row_to_record(row)
+            if payload.decision == "approve" and record.status in {
+                DocumentStatus.BLOCKED_SECURITY,
+                DocumentStatus.FAILED_CLOSED,
+            }:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"Cannot approve document in '{record.status.value}' state "
+                        "(fail-closed policy)."
+                    ),
+                )
+
+            new_status = (
+                DocumentStatus.APPROVED
+                if payload.decision == "approve"
+                else DocumentStatus.REJECTED
+            )
+            note_prefix = f"[{payload.reviewer}]"
+            full_note = f"{note_prefix} {payload.note}".strip()
+            updated = record.model_copy(
+                update={
+                    "status": new_status,
+                    "reviewer_note": full_note,
+                }
+            )
+            row.status = new_status.value
+            row.payload_json = updated.model_dump_json()
+            await session.commit()
+
+        return updated
+
+    return application
+
+
+app = create_app()

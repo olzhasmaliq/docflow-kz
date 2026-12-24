@@ -1,0 +1,143 @@
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from decimal import Decimal
+from enum import StrEnum
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+
+class DocumentStatus(StrEnum):
+    PENDING_REVIEW = "pending_review"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    BLOCKED_SECURITY = "blocked_security"
+    FAILED_CLOSED = "failed_closed"
+
+
+class Severity(StrEnum):
+    INFO = "info"
+    WARNING = "warning"
+    CRITICAL = "critical"
+
+
+class LineItem(BaseModel):
+    description: str
+    quantity: Decimal = Field(default=Decimal("1"))
+    unit_price: Decimal
+    line_total: Decimal
+
+
+class Citation(BaseModel):
+    page: int = Field(ge=1)
+    line: int = Field(ge=1)
+    quote: str
+
+
+class Finding(BaseModel):
+    code: str
+    severity: Severity
+    message: str
+    citation: Citation | None = None
+
+
+class PIIMatch(BaseModel):
+    entity_type: str  # "IIN", "IBAN", "CARD_PAN"
+    placeholder: str
+    page: int | None = None
+    line: int | None = None
+
+
+class PIIRedactionResult(BaseModel):
+    redacted_text: str
+    matches: list[PIIMatch] = Field(default_factory=list)
+    masked_count: int = 0
+
+
+class InjectionScanResult(BaseModel):
+    detected: bool
+    risk_score: float = Field(ge=0.0, le=1.0)
+    matched_rules: list[str] = Field(default_factory=list)
+    snippets: list[str] = Field(default_factory=list)
+
+
+class ExtractedPage(BaseModel):
+    page: int
+    lines: list[str]
+
+
+class ExtractedDocument(BaseModel):
+    filename: str
+    sha256: str
+    page_count: int
+    full_text: str
+    pages: list[ExtractedPage]
+
+
+class ParsedInvoice(BaseModel):
+    doc_type: str = "AVR"  # AVR | INVOICE | CONTRACT
+    doc_number: str = ""
+    doc_date: str = ""
+    vendor_name: str = ""
+    vendor_bin: str = ""
+    buyer_name: str = ""
+    currency: str = "KZT"
+    line_items: list[LineItem] = Field(default_factory=list)
+    stated_subtotal: Decimal = Decimal("0")
+    stated_vat_rate: Decimal = Decimal("0.12")
+    stated_vat_amount: Decimal = Decimal("0")
+    stated_grand_total: Decimal = Decimal("0")
+    raw_clauses: list[str] = Field(default_factory=list)
+
+
+class MathVerificationResult(BaseModel):
+    passed: bool
+    computed_subtotal: Decimal
+    computed_vat: Decimal
+    computed_grand_total: Decimal
+    discrepancies: list[Finding] = Field(default_factory=list)
+
+
+class VendorLookupResult(BaseModel):
+    bin: str
+    found: bool
+    legal_name: str | None = None
+    status: str = "unknown"  # active | suspended | tax_debt | unknown
+    risk_flag: bool = True
+    source: str = "synthetic_registry"
+
+
+class ToolTraceEntry(BaseModel):
+    tool: str
+    args: dict[str, Any] = Field(default_factory=dict)
+    ok: bool = True
+    duration_ms: float = 0.0
+    summary: str = ""
+
+
+class DocumentAuditRecord(BaseModel):
+    document_id: str
+    filename: str
+    sha256: str
+    status: DocumentStatus
+    provider: str
+    model: str
+    parsed: ParsedInvoice | None = None
+    vendor_check: VendorLookupResult | None = None
+    math_check: MathVerificationResult | None = None
+    pii_masked_count: int = 0
+    injection_detected: bool = False
+    findings: list[Finding] = Field(default_factory=list)
+    tool_trace: list[ToolTraceEntry] = Field(default_factory=list)
+    recommended_action: str = "review"  # approve | reject | block
+    reviewer_note: str | None = None
+    latency_ms: float = 0.0
+    estimated_cost_usd: float = 0.0
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+class DecisionRequest(BaseModel):
+    decision: str = Field(pattern="^(approve|reject)$")
+    reviewer: str = "human_reviewer"
+    note: str = ""
