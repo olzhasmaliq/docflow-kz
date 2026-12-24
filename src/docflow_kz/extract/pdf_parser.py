@@ -19,10 +19,14 @@ from docflow_kz.schemas import (
 _DOC_NUMBER_RE = re.compile(
     r"(?i)(?:№\s*([A-ZА-ЯЁ0-9][A-ZА-ЯЁ0-9\-/]*)|(?:номер|number)\s*:\s*([A-ZА-ЯЁ0-9\-/]+))"
 )
-_DOC_DATE_RE = re.compile(r"(?i)(?:дата|date)\s*:\s*(\d{4}-\d{2}-\d{2}|\d{2}\.\d{2}\.\d{4})")
-_VENDOR_NAME_RE = re.compile(r"(?i)^(?:исполнитель|поставщик|vendor)\s*:\s*(.+)$")
-_VENDOR_BIN_RE = re.compile(r"(?i)(?:БИН|BIN)\s*[:№#]?\s*(\d{12})\b")
-_BUYER_NAME_RE = re.compile(r"(?i)^(?:заказчик|buyer)\s*:\s*(.+)$")
+_DOC_DATE_RE = re.compile(
+    r"(?i)(?:дата|күні|date)\s*:\s*(\d{4}-\d{2}-\d{2}|\d{2}\.\d{2}\.\d{4})"
+)
+_VENDOR_NAME_RE = re.compile(
+    r"(?i)^(?:исполнитель|поставщик|орындаушы|жеткізуші|vendor)\s*:\s*(.+)$"
+)
+_VENDOR_BIN_RE = re.compile(r"(?i)(?:БИН|БСН|BIN)\s*[:№#]?\s*(\d{12})\b")
+_BUYER_NAME_RE = re.compile(r"(?i)^(?:заказчик|тапсырыс беруші|buyer)\s*:\s*(.+)$")
 _KV_ITEM_RE = re.compile(
     r"^\s*\d+\.\s+(.+?)\s*\|\s*qty=([\d.,]+)\s*\|\s*price=([\d., ]+)\s*\|\s*total=([\d., ]+)\s*$",
     re.IGNORECASE,
@@ -30,12 +34,14 @@ _KV_ITEM_RE = re.compile(
 _PIPE_ITEM_RE = re.compile(
     r"^\s*\d+\s*\|\s*(.+?)\s*\|\s*([\d.,]+)\s*\|\s*([\d., ]+)\s*\|\s*([\d., ]+)\s*$"
 )
-_SUBTOTAL_RE = re.compile(r"(?i)^(?:итого без ндс|subtotal)\s*:\s*([\d\s.,]+)")
+_SUBTOTAL_RE = re.compile(r"(?i)^(?:итого без ндс|ққс-сыз жиыны|subtotal)\s*:\s*([\d\s.,]+)")
 _VAT_RE = re.compile(
-    r"(?i)^(?:ндс|vat)(?:\s*\(\s*([\d.,]+)\s*%\s*\))?\s*:\s*([\d\s.,]+)"
+    r"(?i)^(?:ндс|ққс|vat)(?:\s*\(\s*([\d.,]+)\s*%\s*\))?\s*:\s*([\d\s.,]+)"
 )
-_GRAND_TOTAL_RE = re.compile(r"(?i)^(?:всего к оплате|grand total)\s*:\s*([\d\s.,]+)")
-_CLAUSE_RE = re.compile(r"(?i)^(?:условие|clause|примечание|note)\s*:\s*(.+)$")
+_GRAND_TOTAL_RE = re.compile(
+    r"(?i)^(?:всего к оплате|барлығы төлеуге|жалпы сомасы|grand total)\s*:\s*([\d\s.,]+)"
+)
+_CLAUSE_RE = re.compile(r"(?i)^(?:условие|шарт|clause|примечание|ескерту|note)\s*:\s*(.+)$")
 
 
 def _to_decimal(raw: str, default: Decimal = Decimal("0")) -> Decimal:
@@ -91,11 +97,16 @@ def find_citation(doc: ExtractedDocument, needle: str) -> Citation | None:
 
 
 def _detect_doc_type(upper_text: str) -> str:
-    if "АКТ ВЫПОЛНЕННЫХ РАБОТ" in upper_text or re.search(r"DOC_TYPE\s*:\s*AVR", upper_text):
+    if (
+        "АКТ ВЫПОЛНЕННЫХ РАБОТ" in upper_text
+        or "ОРЫНДАЛҒАН ЖҰМЫСТАР АКТІСІ" in upper_text
+        or re.search(r"DOC_TYPE\s*:\s*AVR", upper_text)
+    ):
         return "AVR"
     if (
         "СЧЕТ НА ОПЛАТУ" in upper_text
         or "СЧЁТ НА ОПЛАТУ" in upper_text
+        or "ТӨЛЕМ ШОТЫ" in upper_text
         or "INVOICE" in upper_text
     ):
         return "INVOICE"

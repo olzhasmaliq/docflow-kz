@@ -8,7 +8,7 @@ _IBAN_RE = re.compile(r"\bKZ[0-9A-Z]{18}\b")
 _CARD_RE = re.compile(r"(?<!\d)(?:\d[ -]?){15}\d(?!\d)")
 _LABELED_IIN_RE = re.compile(r"(?i)((?:ИИН|ЖСН|IIN)\s*[:№#]?\s*)(\d{12})(?!\d)")
 _STANDALONE_12_RE = re.compile(r"(?<!\d)(\d{12})(?!\d)")
-_BIN_PREFIX_RE = re.compile(r"(?i)(?:БИН|BIN)\s*[:№#]?\s*$")
+_BIN_PREFIX_RE = re.compile(r"(?i)(?:БИН|БСН|BIN)\s*[:№#]?\s*$")
 
 _IIN_WEIGHTS_PRIMARY = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
 _IIN_WEIGHTS_FALLBACK = (3, 4, 5, 6, 7, 8, 9, 10, 11, 1, 2)

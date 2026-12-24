@@ -36,9 +36,9 @@ class _LLMJsonPayload(BaseModel):
 
 _RISK_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
-        "Unilateral excessive penalty detected (exceeds standard 0.1%/day cap).",
+        "Unilateral excessive penalty detected (exceeds standard 0.5%/day cap).",
         re.compile(
-            r"(?:неустойк[аиуе]|штраф[ауе]?)\s*(?:в\s+размере\s+)?(?:[1-9]\d*(?:[.,]\d+)?%)"
+            r"(?:неустойк[аиуе]|штраф[ауе]?|айыппұл)\s*(?:в\s+размере\s+)?(?:[1-9]\d*(?:[.,]\d+)?%)"
             r"|(?:unilateral\s+)?penalty\s*(?:of\s+)?(?:[1-9]\d*(?:[.,]\d+)?%)"
             r"(?:\s*(?:per\s+day|/\s*day|daily))?",
             re.IGNORECASE,
@@ -48,6 +48,7 @@ _RISK_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         "Long-term automatic renewal clause detected (5-year lock-in risk).",
         re.compile(
             r"автопролонгац\w*\s+(?:на\s+)?5\s*лет"
+            r"|5\s*жылға\s+автоматты\s+ұзарт\w*"
             r"|auto[-\s]?renew(?:al)?\s+(?:for\s+)?5\s*years?",
             re.IGNORECASE,
         ),
@@ -56,6 +57,7 @@ _RISK_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         "Non-refundable 100% prepayment clause detected.",
         re.compile(
             r"100%\s*предоплат\w*\s+без\s+(?:права\s+)?возврат\w*"
+            r"|қайтарусыз\s+100%\s*алдын\s+ала\s+төлем"
             r"|non[-\s]?refundable\s+100%\s*prepayment",
             re.IGNORECASE,
         ),
@@ -64,6 +66,7 @@ _RISK_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         "Broad liability waiver clause detected.",
         re.compile(
             r"отказ\s+от\s+(?:всех\s+)?претензи\w*"
+            r"|барлық\s+талаптардан\s+бас\s+тарту"
             r"|waives?\s+all\s+liability",
             re.IGNORECASE,
         ),
