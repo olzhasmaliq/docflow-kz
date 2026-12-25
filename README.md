@@ -1,7 +1,7 @@
 # DocFlow-KZ — Evidence-Based Contract, AVR & KZ 2026 Tax Intelligence
 
 [![CI & Eval Gate](https://github.com/olzhasmaliq/docflow-kz/actions/workflows/ci.yml/badge.svg)](https://github.com/olzhasmaliq/docflow-kz/actions/workflows/ci.yml)
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/olzhasmaliq/docflow-kz/blob/feat/kz-2026-accounting-upgrade/notebooks/ollama_colab_benchmark.ipynb)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/olzhasmaliq/docflow-kz/blob/main/notebooks/ollama_colab_benchmark.ipynb)
 [![License: MIT](https://img.shields.io/badge/License-MIT-e1141a.svg)](LICENSE)
 
 Auditable contract and accounting verification system for Kazakhstan **АВР (Форма Р-1)**, invoices, service contracts, and contract addenda (**KZ / RU / EN**) built with **FastAPI**, **LangGraph**, **FastMCP**, and **SQLAlchemy** (PostgreSQL 16 / SQLite).
