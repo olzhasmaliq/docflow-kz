@@ -296,13 +296,18 @@ async def _verify_node(state: PipelineState) -> dict[str, Any]:
 
         # 2. Deterministic invoice math check
         t0 = time.perf_counter()
-        math_check = verify_invoice_math(parsed, default_vat_rate=parsed.stated_vat_rate)
+        effective_vat_rate = (
+            parsed.stated_vat_rate
+            if parsed.stated_vat_rate is not None
+            else settings.default_vat_rate
+        )
+        math_check = verify_invoice_math(parsed, default_vat_rate=settings.default_vat_rate)
         trace.append(
             ToolTraceEntry(
                 tool="verify_invoice_math",
                 args={
                     "line_items": len(parsed.line_items),
-                    "vat_rate": str(parsed.stated_vat_rate),
+                    "vat_rate": str(effective_vat_rate),
                 },
                 ok=math_check.passed,
                 duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),

@@ -1,17 +1,20 @@
 from __future__ import annotations
 
 import json
+from decimal import Decimal
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
 from fastmcp import Client
+from fpdf import FPDF
 
 from docflow_kz.agent import graph as agent_graph
 from docflow_kz.agent.graph import get_checkpoint_state, run_document_pipeline
 from docflow_kz.agent.llm import LLMFailClosedError
 from docflow_kz.api.main import create_app
+from docflow_kz.config import settings
 from docflow_kz.db import models as db_models
 from docflow_kz.db.seed import seed_database
 from docflow_kz.mcp_server.server import lookup_vendor_bin, mcp, search_policy_clauses
@@ -275,3 +278,81 @@ async def test_write_endpoints_enforce_api_auth_token(tmp_path: Path):
         )
         assert ok_decide.status_code == 200
         assert ok_decide.json()["status"] == DocumentStatus.APPROVED.value
+
+
+def _make_ascii_pdf(lines: list[str]) -> bytes:
+    pdf = FPDF()
+    pdf.add_page()
+    pdf.set_font("Helvetica", size=11)
+    for line in lines:
+        pdf.cell(0, 7, line, new_x="LMARGIN", new_y="NEXT")
+    return bytes(pdf.output())
+
+
+@pytest.mark.asyncio
+async def test_default_vat_rate_setting_controls_verification_when_omitted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'vat_rate.db'}"
+    await seed_database(db_url)
+
+    # Invoice omits explicit "(16%)" VAT percentage; VAT amount is 16% of 100000.00
+    pdf_no_pct = _make_ascii_pdf(
+        [
+            "INVOICE # INV-VAT16-001",
+            "Date: 2026-12-25",
+            "Vendor: SteppeTech Service LLP",
+            "BIN: 240140000101",
+            "Buyer: Synthetic Buyer LLP",
+            "1. Cloud audit | qty=1 | price=100000.00 | total=100000.00",
+            "Subtotal: 100000.00",
+            "VAT: 16000.00",
+            "Grand total: 116000.00",
+        ]
+    )
+
+    # Under default 12% VAT, 16000.00 fails verification
+    monkeypatch.setattr(settings, "default_vat_rate", Decimal("0.12"))
+    rec_12 = await run_document_pipeline(
+        pdf_no_pct, "vat_no_pct.pdf", db_url=db_url, provider="mock"
+    )
+    assert rec_12.parsed is not None
+    assert rec_12.parsed.stated_vat_rate is None
+    assert rec_12.math_check is not None
+    assert rec_12.math_check.passed is False
+    assert any(d.code == "VAT_MISMATCH" for d in rec_12.math_check.discrepancies)
+
+    # Switching DEFAULT_VAT_RATE to 0.16 makes the same PDF pass
+    monkeypatch.setattr(settings, "default_vat_rate", Decimal("0.16"))
+    rec_16 = await run_document_pipeline(
+        pdf_no_pct, "vat_no_pct.pdf", db_url=db_url, provider="mock"
+    )
+    assert rec_16.parsed is not None
+    assert rec_16.parsed.stated_vat_rate is None
+    assert rec_16.math_check is not None
+    assert rec_16.math_check.passed is True
+    assert rec_16.math_check.computed_vat == Decimal("16000.00")
+    assert rec_16.recommended_action == "approve"
+
+    # Explicit VAT % in the PDF still takes precedence over DEFAULT_VAT_RATE
+    pdf_explicit_12 = _make_ascii_pdf(
+        [
+            "INVOICE # INV-VAT12-002",
+            "Date: 2026-12-25",
+            "Vendor: SteppeTech Service LLP",
+            "BIN: 240140000101",
+            "Buyer: Synthetic Buyer LLP",
+            "1. Cloud audit | qty=1 | price=100000.00 | total=100000.00",
+            "Subtotal: 100000.00",
+            "VAT (12%): 12000.00",
+            "Grand total: 112000.00",
+        ]
+    )
+    rec_explicit = await run_document_pipeline(
+        pdf_explicit_12, "vat_explicit_12.pdf", db_url=db_url, provider="mock"
+    )
+    assert rec_explicit.parsed is not None
+    assert rec_explicit.parsed.stated_vat_rate == Decimal("0.12")
+    assert rec_explicit.math_check is not None
+    assert rec_explicit.math_check.passed is True

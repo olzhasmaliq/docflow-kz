@@ -250,10 +250,13 @@ async def tool_lookup_vendor_bin(bin_code: str) -> dict[str, object]:
 @mcp.tool()
 def tool_verify_invoice_math(
     parsed: ParsedInvoice,
-    default_vat_rate: str = "0.12",
+    default_vat_rate: str | None = None,
 ) -> dict[str, object]:
     """Read-only deterministic verification of invoice line items, subtotal, VAT, and total."""
-    result = verify_invoice_math(parsed=parsed, default_vat_rate=Decimal(default_vat_rate))
+    resolved_rate = (
+        Decimal(default_vat_rate) if default_vat_rate is not None else settings.default_vat_rate
+    )
+    result = verify_invoice_math(parsed=parsed, default_vat_rate=resolved_rate)
     return result.model_dump(mode="json")
 
 

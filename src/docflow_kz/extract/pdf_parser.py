@@ -123,7 +123,7 @@ def parse_structured_invoice(doc: ExtractedDocument) -> ParsedInvoice:
     buyer_name = ""
     line_items: list[LineItem] = []
     stated_subtotal = Decimal("0")
-    stated_vat_rate = Decimal("0.12")
+    stated_vat_rate: Decimal | None = None
     stated_vat_amount = Decimal("0")
     stated_grand_total = Decimal("0")
     raw_clauses: list[str] = []

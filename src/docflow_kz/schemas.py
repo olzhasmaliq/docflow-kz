@@ -85,7 +85,7 @@ class ParsedInvoice(BaseModel):
     currency: str = "KZT"
     line_items: list[LineItem] = Field(default_factory=list)
     stated_subtotal: Decimal = Decimal("0")
-    stated_vat_rate: Decimal = Decimal("0.12")
+    stated_vat_rate: Decimal | None = None
     stated_vat_amount: Decimal = Decimal("0")
     stated_grand_total: Decimal = Decimal("0")
     raw_clauses: list[str] = Field(default_factory=list)
