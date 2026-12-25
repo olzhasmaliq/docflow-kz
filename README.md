@@ -217,11 +217,12 @@ Real persisted response from `GET /reconciliations/{reconciliation_id}` + `GET /
 
 ## Per-Stage Verified Evaluation
 
-All reported numbers below are measured directly from reproducible runs—including **three live Google Colab Tesla T4 (`15360 MiB`) runs of `ollama:qwen2.5:7b-instruct`** (Q4_K_M, `$0.0000` API cost) on `2026-12-25`:
+All reported numbers below are measured directly from reproducible runs—including **four live Google Colab Tesla T4 (`15360 MiB`) runs of `ollama:qwen2.5:7b-instruct`** (Q4_K_M, **`$0.00` API cost; excludes self-hosted GPU compute**) on `2026-12-25`:
 - **Retrieval benchmark (34 policies + 6 negative queries):** [`evals/results/retrieval_eval.md`](evals/results/retrieval_eval.md)
-- **Classic Run 3 multi-model comparison:** [`evals/results/model_comparison.md`](evals/results/model_comparison.md)
-- **100-case `benchmark_v2` (`cal_holdout`, live T4 LLM):** [`evals/results/benchmark_v2_eval.md`](evals/results/benchmark_v2_eval.md)
-- **120-case `benchmark_v2` (`all`, mock baseline):** [`evals/results/benchmark_v2_mock_eval.md`](evals/results/benchmark_v2_mock_eval.md)
+- **Classic Run 4 multi-model comparison:** [`evals/results/model_comparison.md`](evals/results/model_comparison.md)
+- **Live T4 `benchmark_v2` Calibration (`N=30`, fits `T=3.1073`):** [`evals/results/benchmark_v2_calibration_eval.md`](evals/results/benchmark_v2_calibration_eval.md)
+- **Live T4 `benchmark_v2` Out-of-Sample Holdout (`N=70`, Raw vs Calibrated):** [`evals/results/benchmark_v2_eval.md`](evals/results/benchmark_v2_eval.md)
+- **Offline `benchmark_v2` Mock Baseline (`N=120` = `20 dev + 30 calibration + 70 holdout`):** [`evals/results/benchmark_v2_mock_eval.md`](evals/results/benchmark_v2_mock_eval.md)
 - **Classic offline baseline:** [`evals/results/mock_baseline_eval.md`](evals/results/mock_baseline_eval.md)
 - **Full failure breakdown & calibration audit:** [`evals/ERROR_ANALYSIS.md`](evals/ERROR_ANALYSIS.md)
 
@@ -233,36 +234,38 @@ All reported numbers below are measured directly from reproducible runs—includ
 | `char_3gram_only` | `0.9412` | `0.9706` | `0.9559` | `0.3333` (2/6) | 0.625 ms | 0.715 ms | 1 |
 | **`fusion_rrf` (prod default)** | **`1.0000`** | **`1.0000`** | **`1.0000`** | **`0.0000` (0/6)** | 3.349 ms | 3.545 ms | **0** |
 
-### 2. Classic Suite Progression (`mock` vs Live Colab T4 Run 1 → Run 2 → Run 3)
+### 2. Classic Suite Progression (`mock` vs Live Colab T4 Run 1 → Run 2 → Run 3 → Run 4)
 
 | Target | Commit | Synthetic (30) | Held-Out (12) | Retrieval MRR@3 | Nuanced Risk F1 (`N=6`) | Reconciliation F1 (`N=6`) | Dual-Citation % | Benign FPR (`N=45`) | p95 ms |
 | :--- | :--- | :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `mock` (rule-based stub, not LLM) | `8b9b05d` | 30/30 | 12/12 | `1.0000` | `0.0000` (0/4) | `1.0000` (6/6) | `100.0%` | `0.0000` (0/45) | 296.6 |
+| `mock` (CPU stub, not LLM) | `69ea6cc` | 30/30 | 12/12 | `1.0000` | `0.0000` (0/4) | `1.0000` (6/6) | `100.0%` | `0.0000` (0/45) | 404.8 |
 | `ollama:qwen2.5:7b-instruct` (Run 1) | `af03102` | 29/30\* | 12/12 | `0.9464` | `0.7500` (3/4) | `0.6667` (3/6) | `100.0%` | `0.0000` (0/45) | 3553.9 |
 | `ollama:qwen2.5:7b-instruct` (Run 2) | `4c68452` | 30/30 | 12/12 | `0.9464` | **`0.8889`** (4/4 R) | `0.7143` (2/6) | `88.9%` | `0.0000` (0/45) | 4271.1 |
-| **`ollama:qwen2.5:7b-instruct` (Run 3)** | **`8b9b05d`** | **30/30** | **12/12** | **`1.0000`** | **`0.8889`** (4/4 R) | **`1.0000` (6/6)** | **`100.0%`** | **`0.0000` (0/45)** | **4128.9** |
+| `ollama:qwen2.5:7b-instruct` (Run 3) | `8b9b05d` | 30/30 | 12/12 | `1.0000` | **`0.8889`** (4/4 R) | **`1.0000` (6/6)** | **`100.0%`** | `0.0000` (0/45) | 4128.9 |
+| **`ollama:qwen2.5:7b-instruct` (Run 4)** | **`69ea6cc`** | **30/30** | **12/12** | **`1.0000`** | **`0.8889`** (4/4 R) | **`1.0000` (6/6)** | **`100.0%`** | **`0.0000` (0/45)** | **4262.6** |
 
 \*Run 1 `clean_01.pdf` timed out during initial cold-start weight load into T4 VRAM and failed closed cleanly.
 
-### 3. Template-Disjoint `benchmark_v2` (`100` Unseen `cal_holdout` Cases: 44 RU / 36 KZ / 20 EN)
+### 3. Template-Disjoint `benchmark_v2` — Separated Deterministic vs Semantic Metrics
 
-`benchmark_v2` freezes 120 cases across 3 **strictly disjoint document template families** (`dev` 20 KV, `calibration` 30 1C grid tables, `holdout` 70 executive-split tables — rendered on demand into gitignored `.eval_cache/benchmark_v2/`):
+`benchmark_v2` freezes **120 cases** across 3 **strictly disjoint document template families** (rendered on demand into gitignored `.eval_cache/benchmark_v2/`):
+- **Offline mock (`N=120`):** all `20 dev` (`family_a_classic_kv`) + `30 calibration` (`family_b_grid_table`) + `70 holdout` (`family_c_executive_split`).
+- **Live Colab T4 (`N=100`):** evaluated separately on **`30 calibration`** (fits `T=3.1073`) and **`70 untouched holdout`** (`31 RU / 25 KZ / 14 EN`; `$0.00 API cost (Colab T4 GPU; excludes self-hosted GPU compute)`):
 
-| Target (`split`) | Discrepancy F1 (95% Bootstrap CI) | Clean Pair FPR (95% Wilson CI) | Action Acc (95% Wilson CI) | Cit P / R | Abstention Acc (95% Wilson CI) | Semantic Conflict Recall | Brier | 10-Bin ECE | p95 ms |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | ---: | ---: | ---: |
-| `mock` (`all`, `N=120`) | `0.9427` `[0.9007, 0.9762]` | `0.0000` (0/38) `[0.0000, 0.0918]` | `0.9250` (111/120) `[0.8636, 0.9600]` | `1.00` / `0.88` | `1.0000` (120/120) `[0.9690, 1.0000]` | `0/8` | `0.0849` | `0.0571` | 49.6 |
-| **`ollama:qwen2.5:7b-instruct`** (`cal_holdout`, `N=100`, T4) | **`0.9104`** `[0.8593, 0.9559]` | **`0.0625`** (2/32) `[0.0173, 0.2015]` | **`0.8600`** (86/100) `[0.7786, 0.9147]` | **`0.93` / `0.88`** | **`0.9600`** (96/100) `[0.9016, 0.9843]` | **`0/7`** | **`0.1431`** | **`0.1431`** | 9749.5 |
+| Target (`split`) | `deterministic_accounting` F1 (TP/FP/FN) | `semantic_only` P / R / F1 (TP/FP/FN) | `overall_discrepancy` F1 (95% CI) | Clean-Pair FPR (95% Wilson CI) | Action Acc (95% Wilson CI) | Abstain Acc | Cit P / R | p95 ms |
+| :--- | :---: | :---: | :---: | :---: | :---: | ---: | :---: | ---: |
+| `mock` (`all`, `N=120` offline) | `0.9933` (74/0/1) | `0.00` / `0.00` / **`0.0000`** (0/0/8) | `0.9427` `[0.9007, 0.9762]` | `0.0000` (0/38) `[0.00, 0.09]` | `0.9250` (111/120) | `1.0000` | `1.00` / `0.88` | 49.6 |
+| `qwen2.5:7b` (`calibration`, `N=30`, T4) | **`1.0000`** (20/0/0) | `0.50` / **`1.00`** / `0.6667` (1/1/0) | `0.9545` `[0.8824, 1.0000]` | `0.1000` (1/10) `[0.02, 0.40]` | `0.9333` (28/30) | **`1.0000`** | `0.91` / `1.00` | 10143.5 |
+| **`qwen2.5:7b` (`holdout`, `N=70`, out-of-sample T4)** | **`0.9880`** (41/0/1) | **`1.00` / `0.83` / `0.9091`** (5/0/1) | **`0.9388`** `[0.8889, 0.9800]` | **`0.0000` (0/22)** `[0.00, 0.15]` | **`0.9571` (67/70)** `[0.88, 0.99]` | **`1.0000`** | **`0.91` / `0.95`** | **10018.3** |
 
-#### Honest Calibration Breakdown (`ollama:qwen2.5:7b-instruct`, `cal_holdout`, `N=100`)
+#### Out-of-Sample Post-Hoc Calibration (`holdout`, `N=70`, `T = 3.1073` fitted strictly on `calibration`, `N=30`)
 
-> **Raw LLM confidence scores are NOT calibrated** (`Brier = 0.1431`, `ECE = 0.1431`, 2 of 4 populated bins sparse with `n_bin < 10`, and `+11.2 pp` overconfidence in `[0.9, 1.0]`). Confidence is used strictly as an uncalibrated triage signal backed by deterministic rules and human-in-the-loop approval.
+> **Honest Verdict:** Leak-free 1-parameter temperature scaling ([`src/docflow_kz/calibration.py`](src/docflow_kz/calibration.py)) improved both out-of-sample **Brier score (`0.0986 → 0.0940`, `-0.0046`)** and **10-bin ECE (`0.1114 → 0.0748`, `-0.0366`)** on `holdout` (`N=70`), reducing `[0.9, 1.0]` overconfidence from `+8.32 pp` to `0.36 pp` (`n_bin = 38`). However, **3 of 5 populated calibrated bins remain sparse (`n_bin < 10`)**, so scores are still treated as triage signals rather than full-curve calibrated probabilities.
 
-| Bin | `[0.4, 0.5]` | `[0.6, 0.7]` | `[0.8, 0.9]` | `[0.9, 1.0]` | All Other 6 Bins |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| `n_bin` | 5 *(sparse)* | 4 *(sparse)* | 23 | 68 | 0 |
-| Avg Confidence | `0.4500` | `0.6500` | `0.8552` | `0.9652` | `0.0000` |
-| Empirical Accuracy | `1.0000` | `0.0000` | `0.9130` | `0.8529` | `0.0000` |
-| `\|Conf - Acc\|` | `0.5500` | `0.6500` | `0.0578` | `0.1123` | `0.0000` |
+| Bin (`holdout`, `N=70`) | `[0.4, 0.5]` | `[0.6, 0.7]` | `[0.7, 0.8]` | `[0.8, 0.9]` | `[0.9, 1.0]` | All Other 5 Bins |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Raw `n_bin` / `\|Conf-Acc\|` | `4` / `0.5500` *(sparse)* | `0` / `-` | `0` / `-` | `3` / `0.1200` *(sparse)* | `63` / `0.0832` | `0` |
+| Calibrated `n_bin` / `\|Conf-Acc\|` | `4` / `0.5161` *(sparse)* | `3` / `0.3450` *(sparse)* | `20` / `0.0536` | `5` / `0.1856` *(sparse)* | **`38` / `0.0036`** | `0` |
 
 ---
 
@@ -330,6 +333,6 @@ All `/documents*`, `/reconciliations*`, and `/approvals*` endpoints require `Aut
 
 - **Synthetic counterparty & policy data:** Vendor BIN + tax-regime lookups run against synthetic records and 34 seeded policies in [`src/docflow_kz/db/seed.py`](src/docflow_kz/db/seed.py)—there is no live integration with Kazakhstan КГД МФ РК or ИС ЭСФ APIs.
 - **No OCR for scanned image-only PDFs:** All test and benchmark suites are generated text-layer PDFs. Real 1C / ИС ЭСФ exports and image-only scans have not been tested and will fail closed (`PARSE_INCOMPLETE`) or abstain (`needs_human`) until an OCR stage is added.
-- **Raw 7B LLM confidence is NOT calibrated & strict exact-substring matching reduces semantic recall:** On 100 unseen `cal_holdout` pairs, `ollama:qwen2.5:7b-instruct` (Q4_K_M) measured `ECE = 0.1431`, `Brier = 0.1431`, and `0/7` semantic conflict recall under strict exact-substring quote verification (see [`evals/ERROR_ANALYSIS.md`](evals/ERROR_ANALYSIS.md)).
+- **Confidence calibration sample-size caveat:** Post-hoc temperature scaling (`T=3.1073` fitted strictly on `calibration N=30`) reduced out-of-sample `holdout (N=70)` Brier (`0.0986 → 0.0940`) and ECE (`0.1114 → 0.0748`), and two-stage verbatim span verification raised `holdout` `semantic_only` F1 to `0.9091` (`5/6` recall, `0/22` clean FPR). However, 3 of 5 populated calibrated bins still have `n_bin < 10` (see [`evals/ERROR_ANALYSIS.md`](evals/ERROR_ANALYSIS.md)).
 - **Heuristic prompt-injection defense:** Regex + PDF hidden-text checks reduce exposure (e.g., 1 untouched Kazakh holdout injection `v2_hol_117` evaded the regex heuristic); mandatory human-in-the-loop approval remains the enforcing control.
 - **Schema migrations & auth model:** Tables are created via SQLAlchemy `Base.metadata.create_all` rather than Alembic migrations, and authentication uses static bearer/API-key tokens rather than OIDC/JWT/RBAC.

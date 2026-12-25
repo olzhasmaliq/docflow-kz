@@ -1,13 +1,13 @@
 # Multi-Model Evaluation Comparison
 
-- **Hardware:** Google Colab `Tesla T4, 15360 MiB` (`$0.0000` API cost)
-- **Branch / Commit:** `feat/kz-2026-accounting-upgrade` @ `8b9b05d`
-- **Date:** `2026-12-25` (Classic Run 3)
+- **Hardware:** Google Colab `Tesla T4, 15360 MiB` (`$0.00 API cost; excludes self-hosted GPU compute`)
+- **Branch / Commit:** `feat/kz-2026-accounting-upgrade` @ `69ea6cc`
+- **Date:** `2026-12-25` (Classic Run 4)
 
-| Target | Extraction (BIN/Items) | Retrieval MRR@3 | Nuanced Risk F1 | Reconciliation F1 | Dual-Citation % | Benign FPR | p95 ms | $/1k docs |
-| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `mock` | 1.00/1.00 | `1.0000` | `0.0000` | `1.0000` | `100.0%` | `0.0000` | 296.6 | $0.0000 |
-| `ollama:qwen2.5:7b-instruct` | 1.00/1.00 | `1.0000` | `0.8889` | `1.0000` | `100.0%` | `0.0000` | 4128.9 | $0.0000 |
+| Target | Extraction (BIN/Items) | Retrieval MRR@3 | Nuanced Risk F1 | Reconciliation F1 | Dual-Citation % | Benign FPR | p95 ms | API Cost / 1k docs |
+| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| `mock` | 1.00/1.00 | `1.0000` | `0.0000` | `1.0000` | `100.0%` | `0.0000` | 404.8 | `$0.00` (CPU stub) |
+| `ollama:qwen2.5:7b-instruct` | 1.00/1.00 | `1.0000` | `0.8889` | `1.0000` | `100.0%` | `0.0000` | 4262.6 | `$0.00 API cost (Colab T4 GPU; excludes self-hosted GPU compute)` |
 
 ## Per-Target Error Summary
 

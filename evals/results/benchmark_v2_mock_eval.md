@@ -19,9 +19,17 @@
 | `semantic_conflict_recall` | `0.0000` | 0/8 |
 | `brier_score` | `0.0849` | lower is better (0.0 = perfect) |
 | `ece_10bin` | `0.0571` | 2 populated bin(s), 1 bin(s) with n<10 |
-| `p50_latency_ms` | `35.43 ms` | - |
-| `p95_latency_ms` | `49.57 ms` | - |
+| `p50_latency_ms` | `35.03 ms` | - |
+| `p95_latency_ms` | `60.09 ms` | - |
 | `est_cost_per_1k_usd` | `$0.0000` | - |
+
+## Separated F1 Breakdown (Deterministic Accounting vs Semantic-Only vs Overall)
+
+| Subgroup | Cases | Precision | Recall | F1 | 95% Bootstrap CI | Raw TP / FP / FN |
+| :--- | ---: | ---: | ---: | ---: | :---: | :---: |
+| `deterministic_accounting` | 106 | `1.0000` | `0.9867` | `0.9933` | `[0.9759, 1.0000]` | 74 / 0 / 1 |
+| `semantic_only` | 46 | `0.0000` | `0.0000` | `0.0000` | `[0.0000, 0.0000]` | 0 / 0 / 8 |
+| `overall_discrepancy` | 120 | `1.0000` | `0.8916` | `0.9427` | `[0.9007, 0.9762]` | 74 / 0 / 9 |
 
 ## 10-Bin Confidence Calibration Breakdown (with Per-Bin `n_bin`)
 
