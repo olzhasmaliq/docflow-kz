@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import time
 import uuid
 from datetime import date
@@ -44,6 +45,7 @@ _MONEY_TOL = Decimal("0.05")
 _ABSTENTION_CONFIDENCE_THRESHOLD = 0.70
 _RATE_MATCH_THRESHOLD = 0.42
 _SCOPE_MATCH_THRESHOLD = 0.35
+_POLICY_ID_CODE_RE = re.compile(r"^POL-\d{3}$", re.IGNORECASE)
 
 
 def _quant_money(value: Decimal) -> Decimal:
@@ -445,14 +447,19 @@ async def run_reconciliation_pipeline(
             latency_ms=round((time.perf_counter() - started) * 1000.0, 2),
         )
 
-    existing_keys = {(d.code, d.explanation) for d in discrepancies}
+    existing_codes = {d.code for d in discrepancies}
     for sem in llm_res.discrepancies:
-        key = (sem.code, sem.explanation)
-        if key in existing_keys:
+        code_clean = sem.code.strip().upper()
+        if (
+            sem.severity == "info"
+            or _POLICY_ID_CODE_RE.match(code_clean)
+            or code_clean in existing_codes
+        ):
             continue
+        existing_codes.add(code_clean)
         discrepancies.append(
             ReconciliationDiscrepancy(
-                code=sem.code,
+                code=code_clean,
                 severity=Severity(sem.severity),
                 explanation=sem.explanation,
                 financial_impact_kzt=(
