@@ -42,6 +42,31 @@ def verify_invoice_math(
     discrepancies: list[Finding] = []
     vat_rate = parsed.stated_vat_rate if parsed.stated_vat_rate is not None else default_vat_rate
 
+    if not parsed.line_items or parsed.stated_grand_total <= Decimal("0"):
+        missing_parts: list[str] = []
+        if not parsed.line_items:
+            missing_parts.append("no line items extracted")
+        if parsed.stated_grand_total <= Decimal("0"):
+            missing_parts.append(
+                f"stated grand total is missing or non-positive ({parsed.stated_grand_total})"
+            )
+        discrepancies.append(
+            Finding(
+                code="PARSE_INCOMPLETE",
+                severity=Severity.CRITICAL,
+                message=(
+                    "Cannot verify invoice math safely: " + "; ".join(missing_parts) + "."
+                ),
+            )
+        )
+        return MathVerificationResult(
+            passed=False,
+            computed_subtotal=Decimal("0.00"),
+            computed_vat=Decimal("0.00"),
+            computed_grand_total=Decimal("0.00"),
+            discrepancies=discrepancies,
+        )
+
     for idx, item in enumerate(parsed.line_items, start=1):
         expected_line = _round_money(item.quantity * item.unit_price)
         stated_line = _round_money(item.line_total)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import time
 import uuid
+from decimal import Decimal
 from typing import Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -240,6 +241,43 @@ async def _verify_node(state: PipelineState) -> dict[str, Any]:
     provider = state["provider"]
     findings = list(state.get("findings", []))
     trace = list(state.get("tool_trace", []))
+
+    # Fail closed if structured extraction produced no line items or no positive grand total.
+    if not parsed.line_items or parsed.stated_grand_total <= Decimal("0"):
+        reasons: list[str] = []
+        if not parsed.line_items:
+            reasons.append("0 line items extracted")
+        if parsed.stated_grand_total <= Decimal("0"):
+            reasons.append(f"stated grand total is {parsed.stated_grand_total}")
+        reason_text = "; ".join(reasons)
+        findings.append(
+            Finding(
+                code="PARSE_INCOMPLETE",
+                severity=Severity.CRITICAL,
+                message=(
+                    f"Incomplete structured invoice parse ({reason_text}); failing closed "
+                    "without LLM approval."
+                ),
+            )
+        )
+        trace.append(
+            ToolTraceEntry(
+                tool="check_parse_completeness",
+                args={
+                    "line_items": len(parsed.line_items),
+                    "stated_grand_total": str(parsed.stated_grand_total),
+                },
+                ok=False,
+                duration_ms=0.0,
+                summary=f"fail_closed: {reason_text}",
+            )
+        )
+        return {
+            "status": DocumentStatus.FAILED_CLOSED,
+            "recommended_action": "reject",
+            "findings": findings,
+            "tool_trace": trace,
+        }
 
     resolved_db_url = db_url or settings.database_url
     await ensure_database_seeded(resolved_db_url)

@@ -17,8 +17,13 @@ from docflow_kz.api.main import create_app
 from docflow_kz.config import settings
 from docflow_kz.db import models as db_models
 from docflow_kz.db.seed import seed_database
-from docflow_kz.mcp_server.server import lookup_vendor_bin, mcp, search_policy_clauses
-from docflow_kz.schemas import DocumentStatus
+from docflow_kz.mcp_server.server import (
+    lookup_vendor_bin,
+    mcp,
+    search_policy_clauses,
+    verify_invoice_math,
+)
+from docflow_kz.schemas import DocumentStatus, ParsedInvoice
 
 FIXTURES_DIR = Path(__file__).resolve().parent.parent / "evals" / "fixtures"
 
@@ -385,3 +390,52 @@ async def test_fastmcp_streamable_http_health_route():
         res = await client.get("/health")
         assert res.status_code == 200
         assert res.json() == {"status": "ok", "service": "docflow-kz-mcp"}
+
+
+@pytest.mark.asyncio
+async def test_unparseable_table_with_valid_bin_fails_closed(tmp_path: Path):
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'empty_parse.db'}"
+    await seed_database(db_url)
+
+    # Valid active registry BIN, but garbled/unparseable table and missing totals
+    pdf_bytes = _make_ascii_pdf(
+        [
+            "INVOICE # INV-UNPARSED-001",
+            "Date: 2026-12-25",
+            "Vendor: SteppeTech Service LLP",
+            "BIN: 240140000101",
+            "Buyer: Synthetic Buyer LLP",
+            "Scanned line items: Cloud infrastructure maintenance - see attached image.",
+        ]
+    )
+
+    rec = await run_document_pipeline(
+        pdf_bytes, "unparseable_table.pdf", db_url=db_url, provider="mock"
+    )
+    assert rec.status == DocumentStatus.FAILED_CLOSED
+    assert rec.recommended_action != "approve"
+    assert rec.recommended_action == "reject"
+    parse_findings = [f for f in rec.findings if f.code == "PARSE_INCOMPLETE"]
+    assert len(parse_findings) == 1
+    assert parse_findings[0].severity.value == "critical"
+
+    # Also verify direct verify_invoice_math fails closed on empty invoice
+    math_res = verify_invoice_math(ParsedInvoice())
+    assert math_res.passed is False
+    assert any(d.code == "PARSE_INCOMPLETE" for d in math_res.discrepancies)
+
+    # Also verify line items present but stated grand total missing/zero fails closed
+    pdf_zero_total = _make_ascii_pdf(
+        [
+            "INVOICE # INV-ZERO-002",
+            "Date: 2026-12-25",
+            "Vendor: SteppeTech Service LLP",
+            "BIN: 240140000101",
+            "1. Consulting | qty=1 | price=100000.00 | total=100000.00",
+        ]
+    )
+    rec_zero = await run_document_pipeline(
+        pdf_zero_total, "zero_total.pdf", db_url=db_url, provider="mock"
+    )
+    assert rec_zero.status == DocumentStatus.FAILED_CLOSED
+    assert any(f.code == "PARSE_INCOMPLETE" for f in rec_zero.findings)
