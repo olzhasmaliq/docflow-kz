@@ -23,8 +23,29 @@ from docflow_kz.schemas import (
 _DOC_NUMBER_RE = re.compile(
     r"(?i)(?:№\s*([A-ZА-ЯЁ0-9][A-ZА-ЯЁ0-9\-/]*)|(?:номер|number)\s*:\s*([A-ZА-ЯЁ0-9\-/]+))"
 )
+_ACT_SIGNING_DATE_RE = re.compile(
+    r"(?i)(?:дата\s+подписания(?:\s+авр)?|қол\s+қою\s+күні|(?:act\s+)?signing\s+date)"
+    r"\s*:\s*(\d{4}-\d{2}-\d{2}|\d{2}\.\d{2}\.\d{4})"
+)
+_ESF_DATE_RE = re.compile(
+    r"(?i)(?:дата\s+(?:выписки\s+)?эсф|эшф\s+күні|esf\s+date)"
+    r"\s*:\s*(\d{4}-\d{2}-\d{2}|\d{2}\.\d{2}\.\d{4})"
+)
+_PAYMENT_DATE_RE = re.compile(
+    r"(?i)(?:дата\s+(?:оплаты|платежа)|төлем\s+күні|payment\s+date)"
+    r"\s*:\s*(\d{4}-\d{2}-\d{2}|\d{2}\.\d{2}\.\d{4})"
+)
 _DOC_DATE_RE = re.compile(
+    r"(?i)^(?:дата(?:\s+составления)?|күні|date)\s*:\s*(\d{4}-\d{2}-\d{2}|\d{2}\.\d{2}\.\d{4})"
+)
+_DOC_DATE_INLINE_RE = re.compile(
     r"(?i)(?:дата|күні|date)\s*:\s*(\d{4}-\d{2}-\d{2}|\d{2}\.\d{2}\.\d{4})"
+)
+_PAYMENT_CASH_RE = re.compile(
+    r"(?i)(?:наличн\w*\s*(?:расчет|оплат|деньг)?|қолма-қол|\bcash\b)"
+)
+_PAYMENT_WIRE_RE = re.compile(
+    r"(?i)(?:безналичн\w*|банковский\s+перевод|қолма-қол\s+емес|\bwire\b|\bbank\s+transfer\b)"
 )
 _VENDOR_NAME_RE = re.compile(
     r"(?i)^(?:исполнитель|поставщик|орындаушы|жеткізуші|vendor)\s*:\s*(.+)$"
@@ -32,7 +53,9 @@ _VENDOR_NAME_RE = re.compile(
 _VENDOR_BIN_RE = re.compile(r"(?i)(?:БИН|БСН|BIN)\s*[:№#]?\s*(\d{12})\b")
 _BUYER_NAME_RE = re.compile(r"(?i)^(?:заказчик|тапсырыс беруші|buyer)\s*:\s*(.+)$")
 _KV_ITEM_RE = re.compile(
-    r"^\s*\d+\.\s+(.+?)\s*\|\s*qty=([\d.,]+)\s*\|\s*price=([\d., ]+)\s*\|\s*total=([\d., ]+)\s*$",
+    r"^\s*\d+\.\s+(.+?)\s*\|\s*qty=([\d.,]+)"
+    r"(?:\s*\|\s*unit=([^|\n]+?))?"
+    r"\s*\|\s*price=([\d., ]+)\s*\|\s*total=([\d., ]+)\s*$",
     re.IGNORECASE,
 )
 _PIPE_ITEM_RE = re.compile(
@@ -42,7 +65,13 @@ _SUBTOTAL_RE = re.compile(
     r"(?i)^(?:итого без ндс|ққс-сыз жиыны|subtotal)(?:\s*:\s*|\s+)(\d[\d\s\u00a0.,]*)"
 )
 _VAT_RE = re.compile(
-    r"(?i)^(?:ндс|ққс|vat)(?:\s*\(\s*([\d.,]+)\s*%\s*\))?(?:\s*:\s*|\s+)(\d[\d\s\u00a0.,]*)"
+    r"(?i)^(?:в\s*т\.?\s*ч\.?\s*)?(?:ндс|ққс|vat)"
+    r"(?:\s*\(\s*([\d.,]+)\s*%\s*\)|\s+([\d.,]+)\s*%)?"
+    r"(?:\s*\([^)]*\))?(?:\s*:\s*|\s+)(\d[\d\s\u00a0.,]*)"
+)
+_VAT_INCLUSIVE_RE = re.compile(
+    r"(?i)(?:в\s*т\.?\s*ч\.?\s*ндс|в\s+том\s+числе\s+ндс|ққс-мен\s+бірге|"
+    r"ққс\s+қоса\s+алғанда|incl\.?\s*vat|vat\s+inclusive|including\s+vat)"
 )
 _GRAND_TOTAL_RE = re.compile(
     r"(?i)^(?:всего к оплате|итого к оплате|барлығы төлеуге|жалпы сомасы|grand total)"
@@ -52,10 +81,50 @@ _VAT_EXEMPT_RE = re.compile(
     r"(?i)\b(?:без\s+ндс|ндс\s+не\s+облагается|ққс-сыз|ққс\s+салынбайды|"
     r"vat\s+exempt|without\s+vat)\b"
 )
+_VAT_ZERO_RATED_RE = re.compile(
+    r"(?i)(?:ндс\s*\(?0\s*%\)?|ққс\s*\(?0\s*%\)?|vat\s*\(?0\s*%\)?|"
+    r"нулев\w*\s+ставк\w*\s+ндс|zero[\s-]*rated)"
+)
+_VAT_MEDICAL_HINT_RE = re.compile(
+    r"(?i)(?:лекарств|медицин|фармацевт|препарат|medical|pharma|healthcare|дәрі-дәрмек)"
+)
+_VAT_MEDIA_HINT_RE = re.compile(
+    r"(?i)(?:печатн\w*\s+(?:сми|издан)|газет|журнал|periodical\s+print|print\s+media|баспа\s+бақ)"
+)
+_OP_UTILITIES_RE = re.compile(
+    r"(?i)(?:коммунальн|электроэнерг|услуги\s+связи|телекоммуникац|ж/д\s+перевоз|железнодорож|"
+    r"utilities|telecom|rail\s+transport|operation_type\s*:\s*utilities_comms_rail)"
+)
+_OP_EXPORT_RE = re.compile(
+    r"(?i)(?:экспорт\s+товар|таможенн\w*\s+декларац|export\s+of\s+goods|"
+    r"operation_type\s*:\s*export_goods)"
+)
+_OP_NONRES_REV_VAT_RE = re.compile(
+    r"(?i)(?:ндс\s+за\s+нерезидента|reverse[\s-]*charge\s+vat|"
+    r"operation_type\s*:\s*non_resident_reverse_vat)"
+)
+_INCOME_ROYALTY_RE = re.compile(
+    r"(?i)(?:роялти|лицензи\w*\s+(?:на\s+)?по|royalt\w*|software\s+license|"
+    r"income_type\s*:\s*royalty_software)"
+)
+_INCOME_INTL_TRANSPORT_RE = re.compile(
+    r"(?i)(?:международн\w*\s+перевоз|international\s+transport|"
+    r"income_type\s*:\s*international_transport)"
+)
+_PLACE_OUTSIDE_KZ_RE = re.compile(
+    r"(?i)(?:место\s+реализации\s*:\s*за\s+пределами\s+рк|place\s+of\s+supply\s*:\s*outside\s+kz)"
+)
+_RESIDENCY_CERT_RE = re.compile(
+    r"(?i)(?:сертификат\s+резидентства|residency\s+certificate|справка\s+о\s+резидентстве|"
+    r"has_residency_certificate\s*:\s*true)"
+)
 _CLAUSE_RE = re.compile(r"(?i)^(?:условие|шарт|clause|примечание|ескерту|note)\s*:\s*(.+)$")
 
 _DESC_HEADER_RE = re.compile(
     r"(?i)\b(?:наименование|атауы|description|товар\w*|услуг\w*|работ\w*|жұмыс\w*|қызмет\w*|item)\b"
+)
+_UNIT_HEADER_RE = re.compile(
+    r"(?i)(?:ед\.?\s*изм\.?|единица|өлшем(?:\s+бірлігі)?|\bunit\b|\buom\b)"
 )
 _QTY_HEADER_RE = re.compile(
     r"(?i)(?:кол-во|количество|кол\.|саны|\bqty\b|\bquantity\b|\bcount\b)"
@@ -272,6 +341,7 @@ def _detect_table_columns(row: list[str]) -> dict[str, int] | None:
     """Detect RU/KZ/EN invoice/AVR column indices from a table header row."""
     desc_idx: int | None = None
     qty_idx: int | None = None
+    unit_idx: int | None = None
     price_idx: int | None = None
     total_candidates: list[tuple[int, int]] = []  # (priority, col_idx)
 
@@ -281,6 +351,9 @@ def _detect_table_columns(row: list[str]) -> dict[str, int] | None:
             continue
         if desc_idx is None and _DESC_HEADER_RE.search(header):
             desc_idx = idx
+            continue
+        if unit_idx is None and _UNIT_HEADER_RE.search(header):
+            unit_idx = idx
             continue
         if qty_idx is None and _QTY_HEADER_RE.search(header):
             qty_idx = idx
@@ -307,6 +380,8 @@ def _detect_table_columns(row: list[str]) -> dict[str, int] | None:
     }
     if qty_idx is not None:
         cols["quantity"] = qty_idx
+    if unit_idx is not None:
+        cols["unit"] = unit_idx
     return cols
 
 
@@ -336,9 +411,12 @@ def _extract_items_from_tables(doc: ExtractedDocument) -> list[LineItem]:
 
             desc_col = col_map["description"]
             qty_col = col_map.get("quantity")
+            unit_col = col_map.get("unit")
             price_col = col_map["unit_price"]
             total_col = col_map["line_total"]
-            max_needed = max(c for c in (desc_col, qty_col, price_col, total_col) if c is not None)
+            max_needed = max(
+                c for c in (desc_col, qty_col, unit_col, price_col, total_col) if c is not None
+            )
 
             for row in table[header_idx + 1 :]:
                 if _is_column_number_row(row):
@@ -358,6 +436,7 @@ def _extract_items_from_tables(doc: ExtractedDocument) -> list[LineItem]:
                 quantity = (
                     _parse_numeric_cell(row[qty_col]) if qty_col is not None else Decimal("1")
                 )
+                unit = row[unit_col].strip() if unit_col is not None else ""
                 if unit_price is None or line_total is None or quantity is None:
                     continue
 
@@ -367,6 +446,7 @@ def _extract_items_from_tables(doc: ExtractedDocument) -> list[LineItem]:
                         quantity=quantity,
                         unit_price=unit_price,
                         line_total=line_total,
+                        unit=unit,
                     )
                 )
 
@@ -387,8 +467,11 @@ _CONTRACT_CAP_RE = re.compile(
     r"(?:\s*\([^)]*\))?(?:\s*:\s*|\s+)(\d[\d\s\u00a0.,]*)"
 )
 _CONTRACT_VAT_STD_RE = re.compile(
-    r"(?i)(?:с\s+ндс|ндс\s*\(?12\s*%\)?|включая\s+ндс|ққс\s*\(?12\s*%\)?|plus\s+vat|"
-    r"including\s+vat|vat\s*\(?12\s*%\)?|стандартн\w*\s+ставк\w*\s+ндс)"
+    r"(?i)(?:с\s+ндс|ндс\s*\(?(?:12|16)\s*%\)?|включая\s+ндс|ққс\s*\(?(?:12|16)\s*%\)?|"
+    r"plus\s+vat|including\s+vat|vat\s*\(?(?:12|16)\s*%\)?|стандартн\w*\s+ставк\w*\s+ндс)"
+)
+_CONTRACT_VAT_PCT_RE = re.compile(
+    r"(?i)(?:ндс|ққс|vat)\s*\(?\s*(\d{1,2}(?:[.,]\d+)?)\s*%\s*\)?"
 )
 _CONTRACT_PAY_DAYS_RE = re.compile(
     r"(?i)(?:в\s+течение|within|ішінде)?\s*(\d{1,3})\s*"
@@ -400,7 +483,8 @@ _CONTRACT_PENALTY_RE = re.compile(
 )
 _RATE_KV_RE = re.compile(
     r"^\s*\d+\.\s+(.+?)\s*\|\s*(?:rate|price|цена|тариф)\s*=\s*([\d., ]+)"
-    r"(?:\s*\|\s*(?:max_qty|qty|кол-во)\s*=\s*([\d.,]+))?\s*$",
+    r"(?:\s*\|\s*(?:max_qty|qty|кол-во)\s*=\s*([\d.,]+))?"
+    r"(?:\s*\|\s*unit\s*=\s*([^|\n]+?))?\s*$",
     re.IGNORECASE,
 )
 _SCOPE_LINE_RE = re.compile(
@@ -421,22 +505,27 @@ def _extract_rate_card_from_tables(doc: ExtractedDocument) -> list[ContractRateI
             desc_col: int | None = None
             price_col: int | None = None
             qty_col: int | None = None
+            unit_col: int | None = None
 
             for idx, row in enumerate(table[:3]):
                 d_col = next((i for i, c in enumerate(row) if _DESC_HEADER_RE.search(c)), None)
                 p_col = next((i for i, c in enumerate(row) if _RATE_HEADER_RE.search(c)), None)
                 q_col = next((i for i, c in enumerate(row) if _QTY_HEADER_RE.search(c)), None)
+                u_col = next((i for i, c in enumerate(row) if _UNIT_HEADER_RE.search(c)), None)
                 if d_col is not None and p_col is not None:
                     header_idx = idx
                     desc_col = d_col
                     price_col = p_col
                     qty_col = q_col
+                    unit_col = u_col
                     break
 
             if header_idx is None or desc_col is None or price_col is None:
                 continue
 
-            max_needed = max(c for c in (desc_col, price_col, qty_col) if c is not None)
+            max_needed = max(
+                c for c in (desc_col, price_col, qty_col, unit_col) if c is not None
+            )
             for row in table[header_idx + 1 :]:
                 if _is_column_number_row(row) or len(row) <= max_needed:
                     continue
@@ -450,11 +539,13 @@ def _extract_rate_card_from_tables(doc: ExtractedDocument) -> list[ContractRateI
                 if unit_price is None or unit_price <= Decimal("0"):
                     continue
                 max_qty = _parse_numeric_cell(row[qty_col]) if qty_col is not None else None
+                unit = row[unit_col].strip() if unit_col is not None else ""
                 rates.append(
                     ContractRateItem(
                         description=desc,
                         unit_price=unit_price,
                         max_quantity=max_qty,
+                        unit=unit,
                     )
                 )
     return rates
@@ -463,6 +554,7 @@ def _extract_rate_card_from_tables(doc: ExtractedDocument) -> list[ContractRateI
 def parse_contract_terms(doc: ExtractedDocument) -> ContractTerms:
     """Deterministically extract structured commercial terms from a KZ/RU/EN contract PDF."""
     contract_number = ""
+    contract_date = ""
     vendor_bin = ""
     vendor_name = ""
     valid_from = ""
@@ -470,6 +562,8 @@ def parse_contract_terms(doc: ExtractedDocument) -> ContractTerms:
     max_amount: Decimal | None = None
     vat_exempt = False
     vat_standard = False
+    vat_zero_rated = False
+    stated_vat_rate: Decimal | None = None
     payment_terms_days: int | None = None
     penalty_rate_daily: Decimal | None = None
     rate_card: list[ContractRateItem] = []
@@ -479,6 +573,11 @@ def parse_contract_terms(doc: ExtractedDocument) -> ContractTerms:
         for line in page.lines:
             if not contract_number and (m := _DOC_NUMBER_RE.search(line)):
                 contract_number = (m.group(1) or m.group(2) or "").strip()
+
+            if not contract_date and (m := _DOC_DATE_RE.match(line)):
+                contract_date = m.group(1).strip()
+            elif not contract_date and (m := _DOC_DATE_INLINE_RE.search(line)):
+                contract_date = m.group(1).strip()
 
             if not vendor_name and (m := _VENDOR_NAME_RE.match(line)):
                 vendor_name = m.group(1).strip()
@@ -505,8 +604,12 @@ def parse_contract_terms(doc: ExtractedDocument) -> ContractTerms:
             if not _SUBTOTAL_RE.match(line):
                 if _VAT_EXEMPT_RE.search(line):
                     vat_exempt = True
+                if _VAT_ZERO_RATED_RE.search(line):
+                    vat_zero_rated = True
                 if _CONTRACT_VAT_STD_RE.search(line):
                     vat_standard = True
+                if stated_vat_rate is None and (vm := _CONTRACT_VAT_PCT_RE.search(line)):
+                    stated_vat_rate = _to_decimal(vm.group(1)) / Decimal("100")
 
             if m := _SCOPE_LINE_RE.match(line):
                 raw_scope = m.group(1).strip()
@@ -522,6 +625,7 @@ def parse_contract_terms(doc: ExtractedDocument) -> ContractTerms:
                         description=m.group(1).strip(),
                         unit_price=_to_decimal(m.group(2)),
                         max_quantity=_to_decimal(m.group(3)) if m.group(3) else None,
+                        unit=(m.group(4) or "").strip(),
                     )
                 )
                 continue
@@ -530,8 +634,9 @@ def parse_contract_terms(doc: ExtractedDocument) -> ContractTerms:
                 rate_card.append(
                     ContractRateItem(
                         description=m.group(1).strip(),
-                        unit_price=_to_decimal(m.group(3)),
+                        unit_price=_to_decimal(m.group(4)),
                         max_quantity=_to_decimal(m.group(2)),
+                        unit=(m.group(3) or "").strip(),
                     )
                 )
                 continue
@@ -553,21 +658,39 @@ def parse_contract_terms(doc: ExtractedDocument) -> ContractTerms:
         if rate.description not in scope_items:
             scope_items.append(rate.description)
 
-    if vat_exempt and not vat_standard:
+    full_text = doc.full_text
+    if vat_exempt and not vat_standard and not vat_zero_rated:
         vat_mode = "exempt"
-    elif vat_standard:
+        vat_regime = "exempt"
+    elif vat_zero_rated:
+        vat_mode = "exempt"
+        vat_regime = "zero_rated"
+    elif stated_vat_rate == Decimal("0.05") or (
+        stated_vat_rate == Decimal("0.10") and _VAT_MEDICAL_HINT_RE.search(full_text)
+    ):
         vat_mode = "standard"
+        vat_regime = "reduced_medical"
+    elif stated_vat_rate == Decimal("0.10") and _VAT_MEDIA_HINT_RE.search(full_text):
+        vat_mode = "standard"
+        vat_regime = "reduced_media"
+    elif vat_standard or stated_vat_rate in {Decimal("0.12"), Decimal("0.16")}:
+        vat_mode = "standard"
+        vat_regime = "standard"
     else:
         vat_mode = "unknown"
+        vat_regime = "unknown"
 
     return ContractTerms(
         contract_number=contract_number,
+        contract_date=contract_date,
         vendor_bin=vendor_bin,
         vendor_name=vendor_name,
         valid_from=valid_from,
         valid_until=valid_until,
         max_amount=max_amount,
         vat_mode=vat_mode,
+        vat_regime=vat_regime,
+        stated_vat_rate=stated_vat_rate,
         payment_terms_days=payment_terms_days,
         rate_card=rate_card,
         scope_items=scope_items,
@@ -580,15 +703,23 @@ def parse_structured_invoice(doc: ExtractedDocument) -> ParsedInvoice:
     doc_type = _detect_doc_type(doc.full_text.upper())
     doc_number = ""
     doc_date = ""
+    act_signing_date = ""
+    esf_date = ""
+    payment_date = ""
+    payment_method: str = "unknown"
     vendor_name = ""
     vendor_bin = ""
     buyer_name = ""
+    buyer_tax_regime: str = "our_vat"
+    buyer_entity_type: str = "too"
     line_items: list[LineItem] = []
     stated_subtotal = Decimal("0")
     stated_vat_rate: Decimal | None = None
     stated_vat_amount = Decimal("0")
     stated_grand_total = Decimal("0")
     vat_exempt_detected = False
+    vat_zero_rated_detected = False
+    vat_inclusive = False
     raw_clauses: list[str] = []
 
     for page in doc.pages:
@@ -596,8 +727,32 @@ def parse_structured_invoice(doc: ExtractedDocument) -> ParsedInvoice:
             if not doc_number and (m := _DOC_NUMBER_RE.search(line)):
                 doc_number = (m.group(1) or m.group(2) or "").strip()
 
-            if not doc_date and (m := _DOC_DATE_RE.search(line)):
+            if not act_signing_date and (m := _ACT_SIGNING_DATE_RE.search(line)):
+                act_signing_date = m.group(1).strip()
+                continue
+
+            if not esf_date and (m := _ESF_DATE_RE.search(line)):
+                esf_date = m.group(1).strip()
+                continue
+
+            if not payment_date and (m := _PAYMENT_DATE_RE.search(line)):
+                payment_date = m.group(1).strip()
+                if _PAYMENT_CASH_RE.search(line):
+                    payment_method = "cash"
+                elif _PAYMENT_WIRE_RE.search(line):
+                    payment_method = "wire"
+                continue
+
+            if not doc_date and (m := _DOC_DATE_RE.match(line)):
                 doc_date = m.group(1).strip()
+            elif not doc_date and (m := _DOC_DATE_INLINE_RE.search(line)):
+                doc_date = m.group(1).strip()
+
+            if payment_method == "unknown":
+                if _PAYMENT_WIRE_RE.search(line):
+                    payment_method = "wire"
+                elif _PAYMENT_CASH_RE.search(line):
+                    payment_method = "cash"
 
             if not vendor_name and (m := _VENDOR_NAME_RE.match(line)):
                 vendor_name = m.group(1).strip()
@@ -608,6 +763,13 @@ def parse_structured_invoice(doc: ExtractedDocument) -> ParsedInvoice:
 
             if not buyer_name and (m := _BUYER_NAME_RE.match(line)):
                 buyer_name = m.group(1).strip()
+                low_buyer = buyer_name.lower()
+                if re.search(r"(?:^|\b)(?:ип|жеке\s+кәсіпкер|ie)\b", low_buyer):
+                    buyer_entity_type = "ip"
+                if "снр" in low_buyer or "упрощ" in low_buyer or "snr" in low_buyer:
+                    buyer_tax_regime = "snr_simplified"
+                elif "без ндс" in low_buyer or "неплательщик" in low_buyer:
+                    buyer_tax_regime = "our_non_vat"
                 continue
 
             if m := _KV_ITEM_RE.match(line):
@@ -615,8 +777,9 @@ def parse_structured_invoice(doc: ExtractedDocument) -> ParsedInvoice:
                     LineItem(
                         description=m.group(1).strip(),
                         quantity=_to_decimal(m.group(2), Decimal("1")),
-                        unit_price=_to_decimal(m.group(3)),
-                        line_total=_to_decimal(m.group(4)),
+                        unit=(m.group(3) or "").strip(),
+                        unit_price=_to_decimal(m.group(4)),
+                        line_total=_to_decimal(m.group(5)),
                     )
                 )
                 continue
@@ -637,16 +800,29 @@ def parse_structured_invoice(doc: ExtractedDocument) -> ParsedInvoice:
                 continue
 
             if m := _VAT_RE.match(line):
-                if m.group(1) is not None:
-                    stated_vat_rate = _to_decimal(m.group(1)) / Decimal("100")
-                stated_vat_amount = _to_decimal(m.group(2))
+                pct_str = m.group(1) if m.group(1) is not None else m.group(2)
+                if pct_str is not None:
+                    stated_vat_rate = _to_decimal(pct_str) / Decimal("100")
+                stated_vat_amount = _to_decimal(m.group(3))
+                if _VAT_INCLUSIVE_RE.search(line):
+                    vat_inclusive = True
+                if _VAT_ZERO_RATED_RE.search(line):
+                    vat_zero_rated_detected = True
                 continue
 
             if m := _GRAND_TOTAL_RE.match(line):
                 stated_grand_total = _to_decimal(m.group(1))
                 if _VAT_EXEMPT_RE.search(line):
                     vat_exempt_detected = True
+                if _VAT_INCLUSIVE_RE.search(line):
+                    vat_inclusive = True
                 continue
+
+            if _VAT_INCLUSIVE_RE.search(line):
+                vat_inclusive = True
+
+            if _VAT_ZERO_RATED_RE.search(line):
+                vat_zero_rated_detected = True
 
             if _VAT_EXEMPT_RE.search(line):
                 vat_exempt_detected = True
@@ -657,23 +833,76 @@ def parse_structured_invoice(doc: ExtractedDocument) -> ParsedInvoice:
     if not line_items:
         line_items = _extract_items_from_tables(doc)
 
-    if vat_exempt_detected and stated_vat_rate is None and stated_vat_amount == Decimal("0"):
+    if vat_exempt_detected and not vat_zero_rated_detected and stated_vat_rate is None and (
+        stated_vat_amount == Decimal("0")
+    ):
         stated_vat_rate = Decimal("0")
         stated_vat_amount = Decimal("0")
         if stated_subtotal == Decimal("0") and stated_grand_total > Decimal("0"):
             stated_subtotal = stated_grand_total
 
+    full_text = doc.full_text
+    if vat_zero_rated_detected:
+        vat_regime = "zero_rated"
+        if stated_vat_rate is None:
+            stated_vat_rate = Decimal("0")
+    elif vat_exempt_detected and (stated_vat_rate in {None, Decimal("0")}) and (
+        stated_vat_amount == Decimal("0")
+    ):
+        vat_regime = "exempt"
+    elif stated_vat_rate == Decimal("0.05") or (
+        stated_vat_rate == Decimal("0.10") and _VAT_MEDICAL_HINT_RE.search(full_text)
+    ):
+        vat_regime = "reduced_medical"
+    elif stated_vat_rate == Decimal("0.10") and _VAT_MEDIA_HINT_RE.search(full_text):
+        vat_regime = "reduced_media"
+    elif stated_vat_rate is not None or stated_vat_amount > Decimal("0"):
+        vat_regime = "standard"
+    else:
+        vat_regime = "unknown"
+
+    if _OP_NONRES_REV_VAT_RE.search(full_text):
+        operation_type = "non_resident_reverse_vat"
+    elif _OP_UTILITIES_RE.search(full_text):
+        operation_type = "utilities_comms_rail"
+    elif _OP_EXPORT_RE.search(full_text):
+        operation_type = "export_goods"
+    else:
+        operation_type = "standard_services"
+
+    if _INCOME_ROYALTY_RE.search(full_text):
+        income_type = "royalty_software"
+    elif _INCOME_INTL_TRANSPORT_RE.search(full_text):
+        income_type = "international_transport"
+    else:
+        income_type = "services_in_kz"
+
+    place_of_supply_in_kz = not bool(_PLACE_OUTSIDE_KZ_RE.search(full_text))
+    has_residency_certificate = bool(_RESIDENCY_CERT_RE.search(full_text))
+
     return ParsedInvoice(
         doc_type=doc_type,
         doc_number=doc_number,
         doc_date=doc_date,
+        act_signing_date=act_signing_date,
+        esf_date=esf_date,
+        payment_date=payment_date,
+        payment_method=payment_method,
         vendor_name=vendor_name,
         vendor_bin=vendor_bin,
         buyer_name=buyer_name,
+        buyer_tax_regime=buyer_tax_regime,
+        buyer_entity_type=buyer_entity_type,
         line_items=line_items,
         stated_subtotal=stated_subtotal,
         stated_vat_rate=stated_vat_rate,
         stated_vat_amount=stated_vat_amount,
         stated_grand_total=stated_grand_total,
+        vat_regime=vat_regime,
+        vat_inclusive=vat_inclusive,
+        operation_type=operation_type,
+        income_type=income_type,
+        place_of_supply_in_kz=place_of_supply_in_kz,
+        has_residency_certificate=has_residency_certificate,
         raw_clauses=raw_clauses,
     )

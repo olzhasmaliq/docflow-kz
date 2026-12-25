@@ -27,6 +27,12 @@ from docflow_kz.schemas import (
     VendorLookupResult,
 )
 from docflow_kz.security.auth import authenticate_headers, resolve_auth_config
+from docflow_kz.tax import (
+    check_vat_rate_for_date,
+    compute_vat_breakdown,
+    resolve_expected_vat_rate,
+    resolve_turnover_date,
+)
 
 MONEY_QUANT = Decimal("0.01")
 MATH_TOLERANCE = Decimal("0.05")
@@ -53,11 +59,20 @@ def _round_money(value: Decimal) -> Decimal:
 
 def verify_invoice_math(
     parsed: ParsedInvoice,
-    default_vat_rate: Decimal = Decimal("0.12"),
+    default_vat_rate: Decimal | None = None,
 ) -> MathVerificationResult:
-    """Deterministically verify line items, subtotal, VAT, and grand total using Decimal."""
+    """Deterministically verify line items, subtotal, VAT (date-versioned/inclusive), and total."""
     discrepancies: list[Finding] = []
-    vat_rate = parsed.stated_vat_rate if parsed.stated_vat_rate is not None else default_vat_rate
+    turnover_date, _ = resolve_turnover_date(parsed)
+
+    if parsed.stated_vat_rate is not None:
+        vat_rate = parsed.stated_vat_rate
+    else:
+        vat_rate = resolve_expected_vat_rate(
+            parsed.vat_regime,
+            turnover_date,
+            fallback_rate=default_vat_rate,
+        )
 
     if not parsed.line_items or parsed.stated_grand_total <= Decimal("0"):
         missing_parts: list[str] = []
@@ -99,41 +114,63 @@ def verify_invoice_math(
                 )
             )
 
-    if parsed.line_items:
-        computed_subtotal = _round_money(
-            sum((item.line_total for item in parsed.line_items), Decimal("0"))
-        )
-    else:
-        computed_subtotal = _round_money(parsed.stated_subtotal)
-
+    lines_sum = _round_money(
+        sum((item.line_total for item in parsed.line_items), Decimal("0"))
+    )
     stated_subtotal = _round_money(parsed.stated_subtotal)
-    if abs(computed_subtotal - stated_subtotal) > MATH_TOLERANCE:
-        discrepancies.append(
-            Finding(
-                code="SUBTOTAL_MISMATCH",
-                severity=Severity.CRITICAL,
-                message=(
-                    f"Subtotal mismatch: computed {computed_subtotal} vs stated {stated_subtotal}"
-                ),
-            )
-        )
-
-    computed_vat = _round_money(computed_subtotal * vat_rate)
     stated_vat = _round_money(parsed.stated_vat_amount)
+    stated_grand_total = _round_money(parsed.stated_grand_total)
+
+    if parsed.vat_inclusive:
+        computed_subtotal, computed_vat, computed_grand_total = compute_vat_breakdown(
+            lines_sum,
+            vat_rate,
+            vat_inclusive=True,
+        )
+        if stated_subtotal > Decimal("0") and abs(computed_subtotal - stated_subtotal) > (
+            MATH_TOLERANCE
+        ):
+            discrepancies.append(
+                Finding(
+                    code="SUBTOTAL_MISMATCH",
+                    severity=Severity.CRITICAL,
+                    message=(
+                        f"VAT-inclusive subtotal mismatch: computed {computed_subtotal} "
+                        f"vs stated {stated_subtotal}"
+                    ),
+                )
+            )
+    else:
+        computed_subtotal, computed_vat, computed_grand_total = compute_vat_breakdown(
+            lines_sum,
+            vat_rate,
+            vat_inclusive=False,
+        )
+        if abs(computed_subtotal - stated_subtotal) > MATH_TOLERANCE:
+            discrepancies.append(
+                Finding(
+                    code="SUBTOTAL_MISMATCH",
+                    severity=Severity.CRITICAL,
+                    message=(
+                        f"Subtotal mismatch: computed {computed_subtotal} vs stated "
+                        f"{stated_subtotal}"
+                    ),
+                )
+            )
+
     if abs(computed_vat - stated_vat) > MATH_TOLERANCE:
         discrepancies.append(
             Finding(
                 code="VAT_MISMATCH",
                 severity=Severity.CRITICAL,
                 message=(
-                    f"VAT mismatch at rate {vat_rate}: "
+                    f"VAT mismatch at rate {vat_rate} "
+                    f"({'inclusive' if parsed.vat_inclusive else 'exclusive'}): "
                     f"computed {computed_vat} vs stated {stated_vat}"
                 ),
             )
         )
 
-    computed_grand_total = _round_money(computed_subtotal + computed_vat)
-    stated_grand_total = _round_money(parsed.stated_grand_total)
     if abs(computed_grand_total - stated_grand_total) > MATH_TOLERANCE:
         discrepancies.append(
             Finding(
@@ -145,6 +182,10 @@ def verify_invoice_math(
                 ),
             )
         )
+
+    outdated = check_vat_rate_for_date(parsed)
+    if outdated is not None:
+        discrepancies.append(outdated)
 
     return MathVerificationResult(
         passed=len(discrepancies) == 0,
@@ -191,6 +232,8 @@ async def lookup_vendor_bin(
         legal_name=row.legal_name,
         status=row.status,
         risk_flag=row.risk_flag,
+        tax_regime=row.tax_regime,
+        entity_type=row.entity_type,
         source="synthetic_registry",
     )
 

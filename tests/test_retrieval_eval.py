@@ -15,10 +15,10 @@ from evals.eval_retrieval import (  # noqa: E402
 )
 
 
-def test_expanded_policy_corpus_preserves_original_six_and_has_28_clauses() -> None:
-    assert len(SYNTHETIC_POLICIES) == 28
+def test_expanded_policy_corpus_preserves_original_six_and_has_34_clauses() -> None:
+    assert len(SYNTHETIC_POLICIES) == 34
     ids = [p["id"] for p in SYNTHETIC_POLICIES]
-    assert len(set(ids)) == 28
+    assert len(set(ids)) == 34
     assert ids[:6] == ["POL-001", "POL-002", "POL-003", "POL-004", "POL-005", "POL-006"]
 
 

@@ -335,11 +335,10 @@ async def test_default_vat_rate_setting_controls_verification_when_omitted(
     db_url = f"sqlite+aiosqlite:///{tmp_path / 'vat_rate.db'}"
     await seed_database(db_url)
 
-    # Invoice omits explicit "(16%)" VAT percentage; VAT amount is 16% of 100000.00
+    # Undated invoice omits explicit "(16%)" VAT percentage; VAT amount is 16% of 100000.00
     pdf_no_pct = _make_ascii_pdf(
         [
             "INVOICE # INV-VAT16-001",
-            "Date: 2026-12-25",
             "Vendor: SteppeTech Service LLP",
             "BIN: 240140000101",
             "Buyer: Synthetic Buyer LLP",
@@ -373,11 +372,11 @@ async def test_default_vat_rate_setting_controls_verification_when_omitted(
     assert rec_16.math_check.computed_vat == Decimal("16000.00")
     assert rec_16.recommended_action == "approve"
 
-    # Explicit VAT % in the PDF still takes precedence over DEFAULT_VAT_RATE
+    # Explicit VAT % in a pre-2026 PDF still takes precedence over DEFAULT_VAT_RATE
     pdf_explicit_12 = _make_ascii_pdf(
         [
             "INVOICE # INV-VAT12-002",
-            "Date: 2026-12-25",
+            "Date: 2025-12-25",
             "Vendor: SteppeTech Service LLP",
             "BIN: 240140000101",
             "Buyer: Synthetic Buyer LLP",

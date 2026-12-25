@@ -90,8 +90,8 @@ async def test_reportlab_english_grid_table_invoice_pipeline(tmp_path: Path):
         ],
         footer_lines=[
             "Subtotal: 500 000.00",
-            "VAT (12%): 60 000.00",
-            "Grand total: 560 000.00",
+            "VAT (16%): 80 000.00",
+            "Grand total: 580 000.00",
             "Clause: Payment within 10 business days.",
         ],
     )
@@ -117,7 +117,7 @@ async def test_reportlab_english_grid_table_invoice_pipeline(tmp_path: Path):
     assert record.status == DocumentStatus.PENDING_REVIEW
     assert record.recommended_action == "approve"
     assert record.math_check is not None and record.math_check.passed is True
-    assert record.math_check.computed_grand_total == Decimal("560000.00")
+    assert record.math_check.computed_grand_total == Decimal("580000.00")
 
 
 @pytest.mark.asyncio
@@ -181,8 +181,8 @@ async def test_reportlab_1c_russian_and_kazakh_avr_grid_tables(tmp_path: Path):
         ],
         footer_lines=[
             "Итого без НДС: 300 000.00",
-            "НДС (12%): 36 000.00",
-            "Всего к оплате: 336 000.00",
+            "НДС (16%): 48 000.00",
+            "Всего к оплате: 348 000.00",
         ],
         font_name=uni_font,
     )
@@ -209,8 +209,8 @@ async def test_reportlab_1c_russian_and_kazakh_avr_grid_tables(tmp_path: Path):
         ],
         footer_lines=[
             "ҚҚС-сыз жиыны: 250 000.00",
-            "ҚҚС (12%): 30 000.00",
-            "Барлығы төлеуге: 280 000.00",
+            "ҚҚС (16%): 40 000.00",
+            "Барлығы төлеуге: 290 000.00",
         ],
         font_name=uni_font,
     )

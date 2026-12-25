@@ -38,6 +38,7 @@ from docflow_kz.schemas import (
 )
 from docflow_kz.security.injection import scan_prompt_injection
 from docflow_kz.security.pii import redact_extracted_document, redact_pii
+from docflow_kz.tax import evaluate_kz_tax_rules
 
 
 class PipelineState(TypedDict, total=False):
@@ -409,8 +410,37 @@ async def _verify_node(state: PipelineState) -> dict[str, Any]:
                         severity=discrepancy.severity,
                         message=discrepancy.message,
                         citation=citation,
+                        rule_id=discrepancy.rule_id,
+                        legal_ref=discrepancy.legal_ref,
+                        metadata=discrepancy.metadata,
                     )
                 )
+
+            # 2b. Deterministic KZ 2026 Tax & Payment Rules (SNR CIT, 1000 MRP, ESF, Non-Res)
+            t0 = time.perf_counter()
+            tax_findings = evaluate_kz_tax_rules(
+                parsed,
+                vendor=vendor_check,
+                include_vat_rate_check=False,
+            )
+            trace.append(
+                ToolTraceEntry(
+                    tool="evaluate_kz_tax_rules",
+                    args={
+                        "vendor_tax_regime": vendor_check.tax_regime,
+                        "vat_regime": parsed.vat_regime,
+                        "operation_type": parsed.operation_type,
+                    },
+                    ok=not any(f.severity == Severity.CRITICAL for f in tax_findings),
+                    duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                    summary=f"tax_findings={len(tax_findings)}",
+                )
+            )
+            for tf in tax_findings:
+                citation = tf.citation
+                if citation is None and parsed.vendor_bin:
+                    citation = find_citation(extracted, parsed.vendor_bin)
+                findings.append(tf.model_copy(update={"citation": citation}))
 
             # 3. Policy clause lexical + char-3gram fusion search via FastMCP
             t0 = time.perf_counter()

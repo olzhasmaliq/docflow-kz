@@ -39,6 +39,8 @@ class VendorRow(Base):
     legal_name: Mapped[str] = mapped_column(String(255), nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False)
     risk_flag: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    tax_regime: Mapped[str] = mapped_column(String(32), nullable=False, default="our_vat")
+    entity_type: Mapped[str] = mapped_column(String(32), nullable=False, default="too")
     region: Mapped[str] = mapped_column(String(64), nullable=False, default="")
 
 
