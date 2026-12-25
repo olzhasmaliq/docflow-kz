@@ -17,6 +17,8 @@ class Settings(BaseSettings):
     ollama_base_url: str = "http://localhost:11434/v1"
     ollama_model: str = "qwen2.5:7b-instruct"
     default_vat_rate: Decimal = Decimal("0.12")
+    max_upload_bytes: int = 10 * 1024 * 1024  # 10 MiB upload limit
+    api_auth_token: str = ""  # Required in production; empty disables auth for local dev/tests
     llm_timeout_seconds: float = 20.0
     telegram_bot_token: str = ""
     telegram_reviewer_chat_id: str = ""

@@ -112,10 +112,16 @@ def create_dispatcher() -> Dispatcher:
         pdf_bytes = buffer.getvalue()
 
         api_url = f"{settings.api_base_url.rstrip('/')}/documents/ingest"
+        headers = (
+            {"Authorization": f"Bearer {settings.api_auth_token}"}
+            if settings.api_auth_token
+            else {}
+        )
         try:
             async with httpx.AsyncClient(timeout=60.0) as client:
                 response = await client.post(
                     api_url,
+                    headers=headers,
                     files={"file": (filename, pdf_bytes, "application/pdf")},
                 )
                 response.raise_for_status()
@@ -139,10 +145,16 @@ def create_dispatcher() -> Dispatcher:
         reviewer = f"tg:{callback.from_user.username or callback.from_user.id}"
 
         api_url = f"{settings.api_base_url.rstrip('/')}/approvals/{document_id}/decide"
+        headers = (
+            {"Authorization": f"Bearer {settings.api_auth_token}"}
+            if settings.api_auth_token
+            else {}
+        )
         try:
             async with httpx.AsyncClient(timeout=30.0) as client:
                 response = await client.post(
                     api_url,
+                    headers=headers,
                     json={
                         "decision": decision,
                         "reviewer": reviewer,

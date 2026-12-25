@@ -40,7 +40,7 @@ from docflow_kz.security.pii import redact_pii
 class PipelineState(TypedDict, total=False):
     document_id: str
     filename: str
-    pdf_bytes: bytes
+    sha256: str
     db_url: str | None
     provider: str
     model: str
@@ -62,9 +62,16 @@ class PipelineState(TypedDict, total=False):
     started_at: float
 
 
+# Transient in-flight PDF payloads keyed by document_id; never stored in checkpoint state.
+_TRANSIENT_PDF_BYTES: dict[str, bytes] = {}
+
+
 def _extract_node(state: PipelineState) -> dict[str, Any]:
     started = time.perf_counter()
-    pdf_bytes = state["pdf_bytes"]
+    doc_id = state["document_id"]
+    pdf_bytes = _TRANSIENT_PDF_BYTES.get(doc_id)
+    if pdf_bytes is None:
+        raise RuntimeError(f"Transient PDF payload not available for document {doc_id}")
     filename = state["filename"]
     trace = list(state.get("tool_trace", []))
     findings = list(state.get("findings", []))
@@ -508,10 +515,11 @@ async def run_document_pipeline(
     started = time.perf_counter()
 
     doc_id = str(uuid.uuid4())
+    pdf_sha256 = hashlib.sha256(pdf_bytes).hexdigest()
     initial_state: PipelineState = {
         "document_id": doc_id,
         "filename": filename,
-        "pdf_bytes": pdf_bytes,
+        "sha256": pdf_sha256,
         "db_url": active_db_url,
         "provider": active_provider,
         "model": _default_model_for_provider(active_provider),
@@ -524,10 +532,14 @@ async def run_document_pipeline(
         "started_at": started,
     }
 
-    final_state = await _PIPELINE_GRAPH.ainvoke(
-        initial_state,
-        config={"configurable": {"thread_id": doc_id}},
-    )
+    _TRANSIENT_PDF_BYTES[doc_id] = pdf_bytes
+    try:
+        final_state = await _PIPELINE_GRAPH.ainvoke(
+            initial_state,
+            config={"configurable": {"thread_id": doc_id}},
+        )
+    finally:
+        _TRANSIENT_PDF_BYTES.pop(doc_id, None)
     total_latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
     extracted = final_state["extracted"]
 

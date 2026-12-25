@@ -8,6 +8,7 @@ import httpx
 import pytest
 from fastmcp import Client
 
+from docflow_kz.agent import graph as agent_graph
 from docflow_kz.agent.graph import get_checkpoint_state, run_document_pipeline
 from docflow_kz.agent.llm import LLMFailClosedError
 from docflow_kz.api.main import create_app
@@ -181,3 +182,96 @@ async def test_fastapi_lifespan_seeds_and_disposes_engine(tmp_path: Path):
 
     assert db_url not in db_models._ENGINES
     assert not db_models.is_db_seeded(db_url)
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_does_not_persist_raw_pdf_bytes(tmp_path: Path):
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'no_pdf_bytes.db'}"
+    await seed_database(db_url)
+    clean_bytes = (FIXTURES_DIR / "clean_01.pdf").read_bytes()
+
+    record = await run_document_pipeline(
+        clean_bytes, "clean_01.pdf", db_url=db_url, provider="mock"
+    )
+    snapshot = agent_graph._PIPELINE_GRAPH.get_state(
+        {"configurable": {"thread_id": record.document_id}}
+    )
+    assert snapshot is not None
+    assert "pdf_bytes" not in snapshot.values
+    assert snapshot.values.get("sha256") == record.sha256
+    assert snapshot.values.get("filename") == "clean_01.pdf"
+    assert record.document_id not in agent_graph._TRANSIENT_PDF_BYTES
+
+
+@pytest.mark.asyncio
+async def test_upload_exceeding_max_bytes_returns_413(tmp_path: Path):
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'limit.db'}"
+    await seed_database(db_url)
+    app = create_app(db_url=db_url, provider="mock", max_upload_bytes=1024)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        oversized = b"%PDF-1.4\n" + (b"A" * 2048)
+        res = await client.post(
+            "/documents/ingest",
+            files={"file": ("huge.pdf", oversized, "application/pdf")},
+        )
+        assert res.status_code == 413
+        assert "1024" in res.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_write_endpoints_enforce_api_auth_token(tmp_path: Path):
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'auth.db'}"
+    await seed_database(db_url)
+    token = "super-secret-prod-token"
+    app = create_app(db_url=db_url, provider="mock", api_auth_token=token)
+    clean_bytes = (FIXTURES_DIR / "clean_01.pdf").read_bytes()
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        assert (await client.get("/health")).status_code == 200
+
+        no_auth = await client.post(
+            "/documents/ingest",
+            files={"file": ("clean_01.pdf", clean_bytes, "application/pdf")},
+        )
+        assert no_auth.status_code == 401
+
+        bad_auth = await client.post(
+            "/documents/ingest",
+            headers={"Authorization": "Bearer wrong-token"},
+            files={"file": ("clean_01.pdf", clean_bytes, "application/pdf")},
+        )
+        assert bad_auth.status_code == 403
+
+        ok_ingest = await client.post(
+            "/documents/ingest",
+            headers={"Authorization": f"Bearer {token}"},
+            files={"file": ("clean_01.pdf", clean_bytes, "application/pdf")},
+        )
+        assert ok_ingest.status_code == 200
+        doc_id = ok_ingest.json()["document_id"]
+
+        assert (
+            await client.post(
+                f"/approvals/{doc_id}/decide",
+                json={"decision": "approve", "reviewer": "alice", "note": "ok"},
+            )
+        ).status_code == 401
+        assert (
+            await client.post(
+                f"/approvals/{doc_id}/decide",
+                headers={"X-API-Key": "nope"},
+                json={"decision": "approve", "reviewer": "alice", "note": "ok"},
+            )
+        ).status_code == 403
+        ok_decide = await client.post(
+            f"/approvals/{doc_id}/decide",
+            headers={"X-API-Key": token},
+            json={"decision": "approve", "reviewer": "alice", "note": "verified"},
+        )
+        assert ok_decide.status_code == 200
+        assert ok_decide.json()["status"] == DocumentStatus.APPROVED.value
