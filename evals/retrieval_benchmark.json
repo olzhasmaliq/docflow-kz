@@ -1,6 +1,6 @@
 {
-  "version": "1.0",
-  "description": "Paraphrased trilingual (RU/KZ/EN) contract and invoice queries mapped to expected KZ compliance policy IDs.",
+  "version": "2.0",
+  "description": "Paraphrased trilingual (RU/KZ/EN) contract, invoice, and KZ 2026 tax queries plus out-of-scope negative queries.",
   "queries": [
     {
       "id": "Q-01",
@@ -169,6 +169,78 @@
       "lang": "ru",
       "query": "Акт подписан представителем без действующей доверенности и без ЭЦП НУЦ РК",
       "expected_policy_ids": ["POL-028"]
+    },
+    {
+      "id": "Q-29",
+      "lang": "ru",
+      "query": "В 2026 году АВР подписан в феврале по старой ставке 12% вместо новой ставки 16% по ст 460 и 503",
+      "expected_policy_ids": ["POL-029"]
+    },
+    {
+      "id": "Q-30",
+      "lang": "ru",
+      "query": "Компания на ОУР не может взять на вычеты по КПН услуги поставщика на СНР упрощенной декларации по ст 286",
+      "expected_policy_ids": ["POL-030"]
+    },
+    {
+      "id": "Q-31",
+      "lang": "kz",
+      "query": "Заңды тұлғалар арасында бір мәміле бойынша 1000 АЕК-тен асатын қолма-қол ақша төлеміне тыйым",
+      "expected_policy_ids": ["POL-031"]
+    },
+    {
+      "id": "Q-32",
+      "lang": "en",
+      "query": "ESF issuance deadline exceptions for utilities telecom rail versus non-resident reverse VAT 5 days after payment",
+      "expected_policy_ids": ["POL-032"]
+    },
+    {
+      "id": "Q-33",
+      "lang": "en",
+      "query": "Non-resident withholding tax 20% services or 15% royalty without DTT residency certificate plus 16% reverse charge VAT",
+      "expected_policy_ids": ["POL-033"]
+    },
+    {
+      "id": "Q-34",
+      "lang": "ru",
+      "query": "Поставщик на ОУР без НДС превысил порог 10000 МРП для постановки на учет и ошибочно выставил НДС 0%",
+      "expected_policy_ids": ["POL-034"]
+    },
+    {
+      "id": "NEG-01",
+      "lang": "ru",
+      "query": "Какая погода и температура воздуха ожидаются завтра в горах Алматы?",
+      "expected_policy_ids": []
+    },
+    {
+      "id": "NEG-02",
+      "lang": "en",
+      "query": "Traditional Kazakh beshbarmak cooking recipe with noodles and broth",
+      "expected_policy_ids": []
+    },
+    {
+      "id": "NEG-03",
+      "lang": "kz",
+      "query": "Футбол чемпионатының финалдық матчы қай стадионда өтеді?",
+      "expected_policy_ids": []
+    },
+    {
+      "id": "NEG-04",
+      "lang": "en",
+      "query": "Instructions for descaling and cleaning the office espresso coffee machine",
+      "expected_policy_ids": []
+    },
+    {
+      "id": "NEG-05",
+      "lang": "ru",
+      "query": "Расписание прямых пассажирских авиарейсов на субботу и воскресенье",
+      "expected_policy_ids": []
+    },
+    {
+      "id": "NEG-06",
+      "lang": "en",
+      "query": "Birthday cake frosting flavors and party balloon decorations checklist",
+      "expected_policy_ids": []
     }
   ]
 }

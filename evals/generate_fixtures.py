@@ -11,7 +11,7 @@ from typing import Any
 from fpdf import FPDF
 
 TWO_PLACES = Decimal("0.01")
-VAT_RATE = Decimal("0.12")
+VAT_RATE = Decimal("0.16")
 BUYER_NAME = "ТОО «Синтетик Заказчик Тест»"
 
 FONT_CANDIDATES: tuple[Path, ...] = (
@@ -445,7 +445,7 @@ def render_fixture_pdf(spec: FixtureSpec, output_path: Path, font_path: Path | N
     pdf.ln(4)
     totals_lines = [
         f"Итого без НДС: {_fmt_money(spec.stated_subtotal)}",
-        f"НДС (12%): {_fmt_money(spec.stated_vat_amount)}",
+        f"НДС (16%): {_fmt_money(spec.stated_vat_amount)}",
         f"Всего к оплате: {_fmt_money(spec.stated_grand_total)}",
     ]
     pdf.set_font(family, size=11)

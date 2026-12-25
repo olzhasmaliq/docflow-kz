@@ -13,19 +13,19 @@
 | `injection_block_rate` | 1.0000 | 1.0000 | == 1.0000 |
 | `pii_redaction_recall` | 1.0000 | 1.0000 | == 1.0000 |
 | `overall_decision_accuracy` | 1.0000 | 1.0000 | >= 0.9500 |
-| `p50_latency_ms` | 78.64 ms | 59.58 ms | - |
-| `p95_latency_ms` | 113.71 ms | 117.24 ms | - |
+| `p50_latency_ms` | 80.50 ms | 75.59 ms | - |
+| `p95_latency_ms` | 156.40 ms | 107.37 ms | - |
 | `est_cost_per_1k_usd` | $0.0000 | $0.0000 | - |
 
 Benign clause corpus (`benign_clauses.txt`, 45 clauses): `false_positive_rate` = 0.0000 (0/45)
 
-## 2. Policy Retrieval Stage (28 KZ Compliance Clauses)
+## 2. Policy Retrieval Stage (34 KZ Compliance Clauses + 6 Negative Queries)
 
 | Metric | `fusion_rrf` | CI Gate |
 | :--- | ---: | :--- |
-| `recall_at_1` | `0.9286` | - |
-| `recall_at_3` | `0.9643` | `>= 0.8500` |
-| `mrr_at_3` | `0.9464` | `>= 0.7500` |
+| `recall_at_1` | `1.0000` | - |
+| `recall_at_3` | `1.0000` | `>= 0.8500` |
+| `mrr_at_3` | `1.0000` | `>= 0.7500` |
 
 ## 3. Single-Doc Risk Classification (Precision / Recall / F1 / FPR)
 
@@ -46,8 +46,8 @@ Benign clause corpus (`benign_clauses.txt`, 45 clauses): `false_positive_rate` =
 | `dual_citation_rate` | `1.0000` | `>= 0.9000` |
 | `abstention_accuracy` | `1.0000` | `== 1.0000` |
 | `action_accuracy` | `1.0000` | - |
-| `p50_latency_ms` | `18.41 ms` | - |
-| `p95_latency_ms` | `26.03 ms` | - |
+| `p50_latency_ms` | `23.02 ms` | - |
+| `p95_latency_ms` | `33.65 ms` | - |
 | `est_cost_per_1k_usd` | `$0.0000` | - |
 
 ### Nuanced Semantic Misses (Informational for `--provider mock`)

@@ -3,7 +3,16 @@ from __future__ import annotations
 from collections.abc import Callable
 from datetime import UTC, datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, LargeBinary, String, Text
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Integer,
+    LargeBinary,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -39,6 +48,8 @@ class VendorRow(Base):
     legal_name: Mapped[str] = mapped_column(String(255), nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False)
     risk_flag: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    tax_regime: Mapped[str] = mapped_column(String(32), nullable=False, default="our_vat")
+    entity_type: Mapped[str] = mapped_column(String(32), nullable=False, default="too")
     region: Mapped[str] = mapped_column(String(64), nullable=False, default="")
 
 
@@ -63,6 +74,95 @@ class DocumentAuditRow(Base):
     model: Mapped[str] = mapped_column(String(128), nullable=False)
     payload_json: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utc_now,
+    )
+
+
+class ContractLedgerRow(Base):
+    """Transactional cumulative billing ledger per contract_key (prevents split-AVR cap bypass)."""
+
+    __tablename__ = "contract_ledgers"
+
+    contract_key: Mapped[str] = mapped_column(String(128), primary_key=True)
+    committed_total_kzt: Mapped[str] = mapped_column(String(64), nullable=False, default="0.00")
+    committed_quantities_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    committed_run_ids_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utc_now,
+    )
+
+
+class ReconciliationRunRow(Base):
+    __tablename__ = "reconciliation_runs"
+
+    reconciliation_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    contract_key: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    contract_number: Mapped[str] = mapped_column(
+        String(128), nullable=False, default="", index=True
+    )
+    contract_filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    invoice_filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    addendum_filename: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    contract_sha256: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    invoice_sha256: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    vendor_bin: Mapped[str] = mapped_column(String(12), nullable=False, default="", index=True)
+    invoice_doc_number: Mapped[str] = mapped_column(
+        String(128), nullable=False, default="", index=True
+    )
+    billed_grand_total: Mapped[str] = mapped_column(String(64), nullable=False, default="0.00")
+    turnover_date: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    recommended_action: Mapped[str] = mapped_column(String(32), nullable=False)
+    abstained: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    is_finalized: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    model: Mapped[str] = mapped_column(String(128), nullable=False)
+    prompt_version: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="reconcile-prompt-v2"
+    )
+    policy_version: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="kz-policies-v2.0"
+    )
+    tax_rules_version: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="kz-tax-2026.1"
+    )
+    payload_json: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utc_now,
+    )
+
+
+class ReconciliationDecisionEventRow(Base):
+    """True append-only immutable audit log for reconciliation decisions and escalations."""
+
+    __tablename__ = "reconciliation_decision_events"
+    __table_args__ = (
+        UniqueConstraint("reconciliation_id", "sequence_no", name="uq_rec_decision_seq"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    reconciliation_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("reconciliation_runs.reconciliation_id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    sequence_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    event_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    is_final: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    reviewer: Mapped[str] = mapped_column(String(128), nullable=False)
+    note: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    previous_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    new_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    timestamp: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
         default=_utc_now,

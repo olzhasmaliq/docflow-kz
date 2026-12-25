@@ -27,6 +27,7 @@ class LineItem(BaseModel):
     quantity: Decimal = Field(default=Decimal("1"))
     unit_price: Decimal
     line_total: Decimal
+    unit: str = ""
 
 
 class Citation(BaseModel):
@@ -40,6 +41,9 @@ class Finding(BaseModel):
     severity: Severity
     message: str
     citation: Citation | None = None
+    rule_id: str | None = None
+    legal_ref: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class PIIMatch(BaseModel):
@@ -87,15 +91,44 @@ class ParsedInvoice(BaseModel):
     doc_type: str = "AVR"  # AVR | INVOICE | CONTRACT
     doc_number: str = ""
     doc_date: str = ""
+    act_signing_date: str = ""
+    esf_date: str = ""
+    payment_date: str = ""
+    payment_method: Literal["wire", "cash", "unknown"] = "unknown"
     vendor_name: str = ""
     vendor_bin: str = ""
     buyer_name: str = ""
+    buyer_tax_regime: Literal["our_vat", "our_non_vat", "snr_simplified", "unknown"] = "our_vat"
+    buyer_entity_type: Literal["too", "ip", "unknown"] = "too"
     currency: str = "KZT"
     line_items: list[LineItem] = Field(default_factory=list)
     stated_subtotal: Decimal = Decimal("0")
     stated_vat_rate: Decimal | None = None
     stated_vat_amount: Decimal = Decimal("0")
     stated_grand_total: Decimal = Decimal("0")
+    vat_regime: Literal[
+        "standard",
+        "reduced_medical",
+        "reduced_media",
+        "zero_rated",
+        "exempt",
+        "unknown",
+    ] = "unknown"
+    vat_inclusive: bool = False
+    operation_type: Literal[
+        "standard_services",
+        "utilities_comms_rail",
+        "non_resident_reverse_vat",
+        "export_goods",
+    ] = "standard_services"
+    income_type: Literal[
+        "services_in_kz",
+        "royalty_software",
+        "international_transport",
+        "other",
+    ] = "services_in_kz"
+    place_of_supply_in_kz: bool = True
+    has_residency_certificate: bool = False
     raw_clauses: list[str] = Field(default_factory=list)
 
 
@@ -113,6 +146,8 @@ class VendorLookupResult(BaseModel):
     legal_name: str | None = None
     status: str = "unknown"  # active | suspended | tax_debt | unknown
     risk_flag: bool = True
+    tax_regime: Literal["our_vat", "our_non_vat", "snr_simplified", "non_resident"] = "our_vat"
+    entity_type: Literal["too", "ip", "non_resident"] = "too"
     source: str = "synthetic_registry"
 
 
@@ -164,16 +199,27 @@ class ContractRateItem(BaseModel):
     description: str
     unit_price: Decimal
     max_quantity: Decimal | None = None
+    unit: str = ""
 
 
 class ContractTerms(BaseModel):
     contract_number: str = ""
+    contract_date: str = ""
     vendor_bin: str = ""
     vendor_name: str = ""
     valid_from: str = ""
     valid_until: str = ""
     max_amount: Decimal | None = None
     vat_mode: Literal["standard", "exempt", "unknown"] = "unknown"
+    vat_regime: Literal[
+        "standard",
+        "reduced_medical",
+        "reduced_media",
+        "zero_rated",
+        "exempt",
+        "unknown",
+    ] = "unknown"
+    stated_vat_rate: Decimal | None = None
     payment_terms_days: int | None = None
     rate_card: list[ContractRateItem] = Field(default_factory=list)
     scope_items: list[str] = Field(default_factory=list)
@@ -189,12 +235,17 @@ class ReconciliationDiscrepancy(BaseModel):
     contract_citation: Citation | None = None
     invoice_citation: Citation | None = None
     policy_id: str | None = None
+    rule_id: str | None = None
+    legal_ref: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class ReconciliationReport(BaseModel):
     reconciliation_id: str
+    contract_number: str = ""
     contract_filename: str
     invoice_filename: str
+    addendum_filename: str | None = None
     contract_sha256: str
     invoice_sha256: str
     status: DocumentStatus
@@ -202,6 +253,8 @@ class ReconciliationReport(BaseModel):
     overall_confidence: float = Field(ge=0.0, le=1.0)
     abstained: bool = False
     abstention_reason: str | None = None
+    is_finalized: bool = False
+    reviewer_note: str | None = None
     contract_terms: ContractTerms | None = None
     parsed_invoice: ParsedInvoice | None = None
     discrepancies: list[ReconciliationDiscrepancy] = Field(default_factory=list)
@@ -209,6 +262,27 @@ class ReconciliationReport(BaseModel):
     injection_detected: bool = False
     provider: str = "mock"
     model: str = "deterministic-reconcile-v1"
+    prompt_version: str = "reconcile-prompt-v2"
+    policy_version: str = "kz-policies-v2.0"
+    tax_rules_version: str = "kz-tax-2026.1"
     latency_ms: float = 0.0
     estimated_cost_usd: float = 0.0
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+class ReconciliationDecisionRequest(BaseModel):
+    decision: Literal["approve", "reject", "escalate", "comment"]
+    note: str = ""
+
+
+class ReconciliationDecisionEventRecord(BaseModel):
+    id: int
+    reconciliation_id: str
+    sequence_no: int
+    event_type: Literal["comment", "escalated", "approved", "rejected"]
+    is_final: bool
+    reviewer: str
+    note: str = ""
+    previous_status: str
+    new_status: str
+    timestamp: datetime

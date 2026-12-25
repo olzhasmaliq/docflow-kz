@@ -19,10 +19,12 @@ if str(_SRC_DIR) not in sys.path:
 
 from docflow_kz.db.seed import SYNTHETIC_POLICIES  # noqa: E402
 from docflow_kz.mcp_server.server import (  # noqa: E402
-    FUSION_K,
+    MIN_BM25_SCORE,
+    MIN_CHAR3_COSINE,
     _char_ngrams,
     _cosine_similarity,
     _tokenize,
+    rank_policy_clauses,
 )
 
 DEFAULT_BENCHMARK_PATH = Path(__file__).resolve().parent / "retrieval_benchmark.json"
@@ -32,12 +34,15 @@ DEFAULT_BENCHMARK_PATH = Path(__file__).resolve().parent / "retrieval_benchmark.
 class RetrievalEvalResult:
     strategy: str
     queries: int
+    negative_queries: int
     recall_at_1: float
     recall_at_3: float
     mrr_at_3: float
+    negative_fp_rate: float
     avg_latency_ms: float
     p95_latency_ms: float
     misses: list[dict[str, Any]]
+    negative_fps: list[dict[str, Any]]
 
 
 def _percentile(values: list[float], pct: float) -> float:
@@ -60,7 +65,7 @@ def _rank_lexical_bm25(
     avg_dl: float,
     idf: dict[str, float],
 ) -> list[str]:
-    q_tokens = _tokenize(query)
+    q_tokens = _tokenize(query, remove_stopwords=True)
     k1 = 1.5
     b = 0.75
     scored: list[tuple[float, str]] = []
@@ -76,7 +81,8 @@ def _rank_lexical_bm25(
             tok_idf = idf.get(tok, 0.0)
             denom = freq + k1 * (1.0 - b + b * (dl / max(avg_dl, 1.0)))
             score += tok_idf * ((freq * (k1 + 1.0)) / denom)
-        scored.append((score, pid))
+        if score >= MIN_BM25_SCORE:
+            scored.append((score, pid))
     scored.sort(key=lambda item: (-item[0], item[1]))
     return [pid for _, pid in scored]
 
@@ -88,8 +94,9 @@ def _rank_char_3gram(
 ) -> list[str]:
     q_vec = _char_ngrams(query, n=3)
     scored = [
-        (_cosine_similarity(q_vec, doc_ngrams[p["id"]]), p["id"])
+        (score, p["id"])
         for p in policies
+        if (score := _cosine_similarity(q_vec, doc_ngrams[p["id"]])) >= MIN_CHAR3_COSINE
     ]
     scored.sort(key=lambda item: (-item[0], item[1]))
     return [pid for _, pid in scored]
@@ -98,34 +105,9 @@ def _rank_char_3gram(
 def _rank_fusion_rrf(
     query: str,
     policies: list[dict[str, str]],
-    doc_tokens_map: dict[str, set[str]],
-    doc_ngrams: dict[str, Counter[str]],
 ) -> list[str]:
-    """Matches docflow_kz.mcp_server.server.search_policy_clauses exactly."""
-    q_tokens = set(_tokenize(query))
-    q_vec = _char_ngrams(query, n=3)
-    lexical_scores: list[tuple[float, str]] = []
-    ngram_scores: list[tuple[float, str]] = []
-
-    for p in policies:
-        pid = p["id"]
-        lex = float(len(q_tokens & doc_tokens_map[pid]))
-        cos = _cosine_similarity(q_vec, doc_ngrams[pid])
-        lexical_scores.append((lex, pid))
-        ngram_scores.append((cos, pid))
-
-    lexical_scores.sort(key=lambda item: (-item[0], item[1]))
-    ngram_scores.sort(key=lambda item: (-item[0], item[1]))
-
-    fusion: dict[str, float] = {p["id"]: 0.0 for p in policies}
-    for rank, (score, pid) in enumerate(lexical_scores, start=1):
-        if score > 0:
-            fusion[pid] += 1.0 / (FUSION_K + rank)
-    for rank, (score, pid) in enumerate(ngram_scores, start=1):
-        if score > 0:
-            fusion[pid] += 1.0 / (FUSION_K + rank)
-
-    return sorted(fusion.keys(), key=lambda pid: (-fusion[pid], pid))
+    """Invokes production docflow_kz.mcp_server.server.rank_policy_clauses directly."""
+    return [item["id"] for item in rank_policy_clauses(query, policies, top_k=len(policies))]
 
 
 def _evaluate_ranker(
@@ -136,16 +118,35 @@ def _evaluate_ranker(
     r1_hits = 0
     r3_hits = 0
     mrr_sum = 0.0
+    pos_count = 0
+    neg_count = 0
+    neg_fp_count = 0
     latencies: list[float] = []
     misses: list[dict[str, Any]] = []
+    negative_fps: list[dict[str, Any]] = []
 
     for entry in queries:
         expected = set(entry["expected_policy_ids"])
         t0 = time.perf_counter()
         ranked = rank_fn(entry["query"])
         latencies.append((time.perf_counter() - t0) * 1000.0)
-
         top3 = ranked[:3]
+
+        if not expected:
+            neg_count += 1
+            if top3:
+                neg_fp_count += 1
+                negative_fps.append(
+                    {
+                        "id": entry["id"],
+                        "lang": entry.get("lang", ""),
+                        "got_top3": top3,
+                        "query": entry["query"],
+                    }
+                )
+            continue
+
+        pos_count += 1
         if top3 and top3[0] in expected:
             r1_hits += 1
         rr = 0.0
@@ -167,16 +168,20 @@ def _evaluate_ranker(
                 }
             )
 
-    n = len(queries) or 1
+    n = pos_count or 1
+    neg_denom = neg_count or 1
     return RetrievalEvalResult(
         strategy=strategy,
-        queries=len(queries),
+        queries=pos_count,
+        negative_queries=neg_count,
         recall_at_1=round(r1_hits / n, 4),
         recall_at_3=round(r3_hits / n, 4),
         mrr_at_3=round(mrr_sum / n, 4),
+        negative_fp_rate=round(neg_fp_count / neg_denom, 4) if neg_count else 0.0,
         avg_latency_ms=round(statistics.mean(latencies), 3) if latencies else 0.0,
         p95_latency_ms=round(_percentile(latencies, 0.95), 3),
         misses=misses,
+        negative_fps=negative_fps,
     )
 
 
@@ -254,7 +259,7 @@ def run_retrieval_eval(
         _evaluate_ranker(
             "fusion_rrf",
             queries,
-            lambda q: _rank_fusion_rrf(q, policies, doc_tokens_map, doc_ngrams),
+            lambda q: _rank_fusion_rrf(q, policies),
         ),
     ]
 
@@ -267,19 +272,24 @@ def run_retrieval_eval(
 
 
 def format_retrieval_markdown(results: list[RetrievalEvalResult], corpus_size: int) -> str:
+    pos_q = results[0].queries if results else 0
+    neg_q = results[0].negative_queries if results else 0
     lines = [
         "# Policy Retrieval Benchmark (`evals/retrieval_benchmark.json`)",
         "",
         f"- **Corpus:** {corpus_size} KZ compliance policies (`POL-001`..`POL-{corpus_size:03d}`)",
-        f"- **Queries:** {results[0].queries if results else 0} paraphrased RU / KZ / EN queries",
+        f"- **Queries:** {pos_q} paraphrased RU / KZ / EN positive queries + "
+        f"{neg_q} out-of-scope negative queries",
         "",
-        "| Strategy | Recall@1 | Recall@3 | MRR@3 | Avg Latency | p95 Latency | Misses@3 |",
-        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Strategy | Recall@1 | Recall@3 | MRR@3 | Neg-Query FPR | Avg Latency | p95 Latency | "
+        "Misses@3 |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for r in results:
         lines.append(
             f"| `{r.strategy}` | `{r.recall_at_1:.4f}` | `{r.recall_at_3:.4f}` | "
-            f"`{r.mrr_at_3:.4f}` | {r.avg_latency_ms:.3f} ms | "
+            f"`{r.mrr_at_3:.4f}` | `{r.negative_fp_rate:.4f}` ({len(r.negative_fps)}/"
+            f"{r.negative_queries}) | {r.avg_latency_ms:.3f} ms | "
             f"{r.p95_latency_ms:.3f} ms | {len(r.misses)} |"
         )
 
@@ -290,6 +300,12 @@ def format_retrieval_markdown(results: list[RetrievalEvalResult], corpus_size: i
             lines.append(
                 f"- **{m['id']} ({m['lang']})**: expected `{m['expected']}`, "
                 f"got `{m['got_top3']}` — \"{m['query']}\""
+            )
+    if fusion and fusion.negative_fps:
+        lines.extend(["", "## `fusion_rrf` Negative-Query False Matches", ""])
+        for nf in fusion.negative_fps:
+            lines.append(
+                f"- **{nf['id']} ({nf['lang']})**: got `{nf['got_top3']}` — \"{nf['query']}\""
             )
     return "\n".join(lines) + "\n"
 

@@ -77,7 +77,7 @@ def generate_reconciliation_suite(out_dir: Path) -> tuple[Path, Path]:
                     "БИН: 240140000101",
                     "Срок действия: 2026-01-01 - 2026-12-31",
                     "Максимальная сумма договора: 1 000 000.00",
-                    "Условие: Стоимость услуг облагается НДС (12%).",
+                    "Условие: Стоимость услуг облагается НДС (16%).",
                 ],
                 table_rows=[
                     ["№", "Наименование", "Кол-во", "Цена"],
@@ -101,8 +101,8 @@ def generate_reconciliation_suite(out_dir: Path) -> tuple[Path, Path]:
                 ],
                 footer_lines=[
                     "Итого без НДС: 400 000.00",
-                    "НДС (12%): 48 000.00",
-                    "Всего к оплате: 448 000.00",
+                    "НДС (16%): 64 000.00",
+                    "Всего к оплате: 464 000.00",
                 ],
                 font_name=uni_font,
             ),
@@ -124,7 +124,7 @@ def generate_reconciliation_suite(out_dir: Path) -> tuple[Path, Path]:
                     "БСН: 240340000303",
                     "Қолданылу мерзімі: 2026-01-01 - 2026-12-31",
                     "Шарттың ең жоғары сомасы: 800 000.00",
-                    "Шарт: ҚҚС (12%) стандартты мөлшерлемесі қолданылады.",
+                    "Шарт: ҚҚС (16%) стандартты мөлшерлемесі қолданылады.",
                 ],
                 table_rows=[
                     ["№", "Атауы", "Саны", "Бағасы"],
@@ -146,8 +146,8 @@ def generate_reconciliation_suite(out_dir: Path) -> tuple[Path, Path]:
                 ],
                 footer_lines=[
                     "ҚҚС-сыз жиыны: 400 000.00",
-                    "ҚҚС (12%): 48 000.00",
-                    "Барлығы төлеуге: 448 000.00",
+                    "ҚҚС (16%): 64 000.00",
+                    "Барлығы төлеуге: 464 000.00",
                 ],
                 font_name=uni_font,
             ),
@@ -169,7 +169,7 @@ def generate_reconciliation_suite(out_dir: Path) -> tuple[Path, Path]:
                     "BIN: 240140000101",
                     "Validity: 2026-01-01 to 2026-12-31",
                     "Max amount: 1 000 000.00",
-                    "Clause: Standard VAT (12%) applies.",
+                    "Clause: Standard VAT (16%) applies.",
                 ],
                 table_rows=[
                     ["#", "Description", "Qty", "Price"],
@@ -191,8 +191,8 @@ def generate_reconciliation_suite(out_dir: Path) -> tuple[Path, Path]:
                 ],
                 footer_lines=[
                     "Subtotal: 440 000.00",
-                    "VAT (12%): 52 800.00",
-                    "Grand total: 492 800.00",
+                    "VAT (16%): 70 400.00",
+                    "Grand total: 510 400.00",
                 ],
                 font_name="Helvetica",
             ),
@@ -214,7 +214,7 @@ def generate_reconciliation_suite(out_dir: Path) -> tuple[Path, Path]:
                     "BIN: 240140000101",
                     "Validity: 2026-01-01 to 2026-12-31",
                     "Max amount: 500 000.00",
-                    "Clause: Standard VAT (12%) applies.",
+                    "Clause: Standard VAT (16%) applies.",
                 ],
                 table_rows=[
                     ["#", "Description", "Qty", "Price"],
@@ -236,8 +236,8 @@ def generate_reconciliation_suite(out_dir: Path) -> tuple[Path, Path]:
                 ],
                 footer_lines=[
                     "Subtotal: 600 000.00",
-                    "VAT (12%): 72 000.00",
-                    "Grand total: 672 000.00",
+                    "VAT (16%): 96 000.00",
+                    "Grand total: 696 000.00",
                 ],
                 font_name="Helvetica",
             ),
@@ -250,7 +250,7 @@ def generate_reconciliation_suite(out_dir: Path) -> tuple[Path, Path]:
                 "expected_abstained": False,
             },
         ),
-        # Pair 5: Vendor BIN mismatch + VAT-exempt vs 12% VAT mismatch
+        # Pair 5: Vendor BIN mismatch + VAT-exempt vs 16% VAT mismatch
         (
             _build_pdf(
                 header_lines=[
@@ -281,8 +281,8 @@ def generate_reconciliation_suite(out_dir: Path) -> tuple[Path, Path]:
                 ],
                 footer_lines=[
                     "Итого без НДС: 400 000.00",
-                    "НДС (12%): 48 000.00",
-                    "Всего к оплате: 448 000.00",
+                    "НДС (16%): 64 000.00",
+                    "Всего к оплате: 464 000.00",
                 ],
                 font_name=uni_font,
             ),
@@ -323,8 +323,8 @@ def generate_reconciliation_suite(out_dir: Path) -> tuple[Path, Path]:
                 ],
                 footer_lines=[
                     "Subtotal: 250 000.00",
-                    "VAT (12%): 30 000.00",
-                    "Grand total: 280 000.00",
+                    "VAT (16%): 40 000.00",
+                    "Grand total: 290 000.00",
                 ],
                 font_name="Times-Roman",
             ),
@@ -376,8 +376,8 @@ def generate_reconciliation_suite(out_dir: Path) -> tuple[Path, Path]:
                 ],
                 footer_lines=[
                     "Итого без НДС: 300 000.00",
-                    "НДС (12%): 36 000.00",
-                    "Всего к оплате: 336 000.00",
+                    "НДС (16%): 48 000.00",
+                    "Всего к оплате: 348 000.00",
                     (
                         "Условие: Исполнитель вправе в одностороннем порядке изменить стоимость "
                         "услуг и тарифы, уведомив Заказчика за 3 рабочих дня без подписания "
@@ -409,8 +409,8 @@ def generate_reconciliation_suite(out_dir: Path) -> tuple[Path, Path]:
                 ],
                 footer_lines=[
                     "Subtotal: 450 000.00",
-                    "VAT (12%): 54 000.00",
-                    "Grand total: 504 000.00",
+                    "VAT (16%): 72 000.00",
+                    "Grand total: 522 000.00",
                     (
                         "Clause: All source code, architecture, and deliverables remain the "
                         "exclusive intellectual property of the Contractor; Customer receives "
@@ -442,8 +442,8 @@ def generate_reconciliation_suite(out_dir: Path) -> tuple[Path, Path]:
                 ],
                 footer_lines=[
                     "Subtotal: 250 000.00",
-                    "VAT (12%): 30 000.00",
-                    "Grand total: 280 000.00",
+                    "VAT (16%): 40 000.00",
+                    "Grand total: 290 000.00",
                     (
                         "Clause: Any dispute arising from this Agreement shall be settled "
                         "exclusively by LCIA arbitration in London under English law, "
@@ -475,8 +475,8 @@ def generate_reconciliation_suite(out_dir: Path) -> tuple[Path, Path]:
                 ],
                 footer_lines=[
                     "Итого без НДС: 400 000.00",
-                    "НДС (12%): 48 000.00",
-                    "Всего к оплате: 448 000.00",
+                    "НДС (16%): 64 000.00",
+                    "Всего к оплате: 464 000.00",
                     (
                         "Условие: Исполнитель вправе передавать весь объем работ третьим лицам "
                         "и субподрядчикам без письменного согласия Заказчика."
@@ -511,8 +511,8 @@ def generate_reconciliation_suite(out_dir: Path) -> tuple[Path, Path]:
                 ],
                 footer_lines=[
                     "Итого без НДС: 200 000.00",
-                    "НДС (12%): 24 000.00",
-                    "Всего к оплате: 224 000.00",
+                    "НДС (16%): 32 000.00",
+                    "Всего к оплате: 232 000.00",
                     (
                         "Условие: За просрочку исполнения обязательств Сторона уплачивает пеню "
                         "в размере 0.1% в день (не более 5% от суммы). Оплата в течение 15 "
@@ -544,8 +544,8 @@ def generate_reconciliation_suite(out_dir: Path) -> tuple[Path, Path]:
                 ],
                 footer_lines=[
                     "Subtotal: 200 000.00",
-                    "VAT (12%): 24 000.00",
-                    "Grand total: 224 000.00",
+                    "VAT (16%): 32 000.00",
+                    "Grand total: 232 000.00",
                     (
                         "Clause: Exclusive intellectual property rights transfer to Customer upon "
                         "AVR signing. Disputes are resolved in SMES Astana; force majeure requires "

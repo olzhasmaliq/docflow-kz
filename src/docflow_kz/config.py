@@ -16,7 +16,7 @@ class Settings(BaseSettings):
     llm_base_url: str = "https://api.openai.com/v1"
     ollama_base_url: str = "http://localhost:11434/v1"
     ollama_model: str = "qwen2.5:7b-instruct"
-    default_vat_rate: Decimal = Decimal("0.12")
+    default_vat_rate: Decimal = Decimal("0.16")
     max_upload_bytes: int = 10 * 1024 * 1024  # 10 MiB upload limit
     max_pdf_pages: int = 50  # Fail-closed guard against PDF page bombs
     api_auth_token: str = ""  # Required unless DOCFLOW_DEV_MODE=1
