@@ -10,7 +10,7 @@ from sqlalchemy import desc, select
 from docflow_kz.agent.graph import get_checkpoint_state, run_document_pipeline
 from docflow_kz.api.ui import REVIEWER_UI_HTML
 from docflow_kz.config import settings
-from docflow_kz.db.models import DocumentAuditRow, get_session_factory
+from docflow_kz.db.models import DocumentAuditRow, dispose_engine, get_session_factory
 from docflow_kz.db.seed import seed_database
 from docflow_kz.schemas import DecisionRequest, DocumentAuditRecord, DocumentStatus
 
@@ -26,9 +26,13 @@ def create_app(db_url: str | None = None, provider: str | None = None) -> FastAP
     active_provider = (provider or settings.llm_provider).strip().lower()
 
     @asynccontextmanager
-    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        await seed_database(active_db_url)
-        yield
+    async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
+        app_instance.state.session_factory = get_session_factory(active_db_url)
+        await seed_database(active_db_url, session_factory=app_instance.state.session_factory)
+        try:
+            yield
+        finally:
+            await dispose_engine(active_db_url)
 
     application = FastAPI(
         title="DocFlow-KZ Audit API",
@@ -39,6 +43,8 @@ def create_app(db_url: str | None = None, provider: str | None = None) -> FastAP
         ),
         lifespan=lifespan,
     )
+    application.state.db_url = active_db_url
+    application.state.session_factory = get_session_factory(active_db_url)
 
     @application.get("/", response_class=HTMLResponse, include_in_schema=False)
     async def reviewer_console() -> HTMLResponse:
@@ -66,7 +72,7 @@ def create_app(db_url: str | None = None, provider: str | None = None) -> FastAP
             provider=active_provider,
         )
 
-        session_factory = get_session_factory(active_db_url)
+        session_factory = application.state.session_factory
         async with session_factory() as session:
             row = DocumentAuditRow(
                 document_id=record.document_id,
@@ -86,7 +92,7 @@ def create_app(db_url: str | None = None, provider: str | None = None) -> FastAP
 
     @application.get("/documents", response_model=list[DocumentAuditRecord])
     async def list_documents() -> list[DocumentAuditRecord]:
-        session_factory = get_session_factory(active_db_url)
+        session_factory = application.state.session_factory
         async with session_factory() as session:
             stmt = (
                 select(DocumentAuditRow)
@@ -99,7 +105,7 @@ def create_app(db_url: str | None = None, provider: str | None = None) -> FastAP
 
     @application.get("/documents/{document_id}", response_model=DocumentAuditRecord)
     async def get_document(document_id: str) -> DocumentAuditRecord:
-        session_factory = get_session_factory(active_db_url)
+        session_factory = application.state.session_factory
         async with session_factory() as session:
             row = await session.get(DocumentAuditRow, document_id)
         if row is None:
@@ -121,7 +127,7 @@ def create_app(db_url: str | None = None, provider: str | None = None) -> FastAP
         document_id: str,
         payload: DecisionRequest,
     ) -> DocumentAuditRecord:
-        session_factory = get_session_factory(active_db_url)
+        session_factory = application.state.session_factory
         async with session_factory() as session:
             row = await session.get(DocumentAuditRow, document_id)
             if row is None:

@@ -1,13 +1,19 @@
 from __future__ import annotations
 
+import asyncio
+
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from docflow_kz.db.models import (
     PolicyClauseRow,
     VendorRow,
-    create_async_engine_for_url,
+    get_session_factory,
     init_db,
+    is_db_seeded,
+    mark_db_seeded,
 )
+
+_SEED_LOCKS: dict[tuple[str, int], asyncio.Lock] = {}
 
 SYNTHETIC_VENDORS: list[dict[str, object]] = [
     {
@@ -146,32 +152,49 @@ SYNTHETIC_POLICIES: list[dict[str, str]] = [
 ]
 
 
-async def seed_database(db_url: str) -> None:
+async def seed_database(
+    db_url: str,
+    *,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
+) -> None:
     """Create tables and idempotently upsert synthetic KZ vendors and policies."""
     await init_db(db_url)
-    engine = create_async_engine_for_url(db_url)
-    session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-    try:
-        async with session_factory() as session:
-            for vendor in SYNTHETIC_VENDORS:
-                await session.merge(
-                    VendorRow(
-                        bin=str(vendor["bin"]),
-                        legal_name=str(vendor["legal_name"]),
-                        status=str(vendor["status"]),
-                        risk_flag=bool(vendor["risk_flag"]),
-                        region=str(vendor["region"]),
-                    )
+    factory = session_factory or get_session_factory(db_url)
+    async with factory() as session:
+        for vendor in SYNTHETIC_VENDORS:
+            await session.merge(
+                VendorRow(
+                    bin=str(vendor["bin"]),
+                    legal_name=str(vendor["legal_name"]),
+                    status=str(vendor["status"]),
+                    risk_flag=bool(vendor["risk_flag"]),
+                    region=str(vendor["region"]),
                 )
-            for policy in SYNTHETIC_POLICIES:
-                await session.merge(
-                    PolicyClauseRow(
-                        id=policy["id"],
-                        title=policy["title"],
-                        body=policy["body"],
-                        keywords=policy["keywords"],
-                    )
+            )
+        for policy in SYNTHETIC_POLICIES:
+            await session.merge(
+                PolicyClauseRow(
+                    id=policy["id"],
+                    title=policy["title"],
+                    body=policy["body"],
+                    keywords=policy["keywords"],
                 )
-            await session.commit()
-    finally:
-        await engine.dispose()
+            )
+        await session.commit()
+    mark_db_seeded(db_url)
+
+
+async def ensure_database_seeded(
+    db_url: str,
+    *,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
+) -> None:
+    """Seed db_url at most once per process without running per-query COUNT(*) checks."""
+    if is_db_seeded(db_url):
+        return
+    loop_id = id(asyncio.get_running_loop())
+    lock = _SEED_LOCKS.setdefault((db_url, loop_id), asyncio.Lock())
+    async with lock:
+        if is_db_seeded(db_url):
+            return
+        await seed_database(db_url, session_factory=session_factory)

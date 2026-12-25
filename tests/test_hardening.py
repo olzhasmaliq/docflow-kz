@@ -11,8 +11,9 @@ from fastmcp import Client
 from docflow_kz.agent.graph import get_checkpoint_state, run_document_pipeline
 from docflow_kz.agent.llm import LLMFailClosedError
 from docflow_kz.api.main import create_app
+from docflow_kz.db import models as db_models
 from docflow_kz.db.seed import seed_database
-from docflow_kz.mcp_server.server import mcp, search_policy_clauses
+from docflow_kz.mcp_server.server import lookup_vendor_bin, mcp, search_policy_clauses
 from docflow_kz.schemas import DocumentStatus
 
 FIXTURES_DIR = Path(__file__).resolve().parent.parent / "evals" / "fixtures"
@@ -136,3 +137,47 @@ async def test_reviewer_ui_and_checkpoint_endpoint(tmp_path: Path):
         cp = await client.get(f"/documents/{doc_id}/checkpoint")
         assert cp.status_code == 200
         assert cp.json()["thread_id"] == doc_id
+
+
+@pytest.mark.asyncio
+async def test_shared_engine_reuse_and_clean_disposal(tmp_path: Path):
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'pool_reuse.db'}"
+    created_count = 0
+    real_create = db_models.create_async_engine_for_url
+
+    def counting_create(url: str):
+        nonlocal created_count
+        created_count += 1
+        return real_create(url)
+
+    with patch.object(db_models, "create_async_engine_for_url", side_effect=counting_create):
+        await seed_database(db_url)
+        e1 = db_models.get_engine(db_url)
+        e2 = db_models.get_engine(db_url)
+        assert e1 is e2
+        assert db_models.get_session_factory(db_url) is db_models.get_session_factory(db_url)
+
+        vendor = await lookup_vendor_bin("240140000101", db_url=db_url)
+        policies = await search_policy_clauses("НДС 12%", top_k=2, db_url=db_url)
+        assert vendor.found is True
+        assert len(policies) == 2
+        assert created_count == 1
+
+    await db_models.dispose_engine(db_url)
+    assert db_url not in db_models._ENGINES
+    assert not db_models.is_db_seeded(db_url)
+
+
+@pytest.mark.asyncio
+async def test_fastapi_lifespan_seeds_and_disposes_engine(tmp_path: Path):
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'lifespan.db'}"
+    app = create_app(db_url=db_url, provider="mock")
+
+    async with app.router.lifespan_context(app):
+        assert db_models.is_db_seeded(db_url)
+        assert db_url in db_models._ENGINES
+        vendor = await lookup_vendor_bin("240140000101", session_factory=app.state.session_factory)
+        assert vendor.found is True
+
+    assert db_url not in db_models._ENGINES
+    assert not db_models.is_db_seeded(db_url)

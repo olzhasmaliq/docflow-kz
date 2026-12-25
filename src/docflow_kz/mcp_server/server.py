@@ -6,13 +6,12 @@ from collections import Counter
 from decimal import ROUND_HALF_UP, Decimal
 
 from fastmcp import FastMCP
-from sqlalchemy import func, select
-from sqlalchemy.exc import OperationalError, ProgrammingError
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from docflow_kz.config import settings
-from docflow_kz.db.models import PolicyClauseRow, VendorRow, create_async_engine_for_url
-from docflow_kz.db.seed import seed_database
+from docflow_kz.db.models import PolicyClauseRow, VendorRow, get_session_factory
+from docflow_kz.db.seed import ensure_database_seeded
 from docflow_kz.schemas import (
     Finding,
     MathVerificationResult,
@@ -110,53 +109,44 @@ def verify_invoice_math(
     )
 
 
-async def _ensure_seeded(db_url: str, table_model: type[VendorRow] | type[PolicyClauseRow]) -> None:
-    engine = create_async_engine_for_url(db_url)
-    session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-    needs_seed = False
-    try:
-        async with session_factory() as session:
-            count = await session.scalar(select(func.count()).select_from(table_model))
-            needs_seed = (count or 0) == 0
-    except (OperationalError, ProgrammingError):
-        needs_seed = True
-    finally:
-        await engine.dispose()
-
-    if needs_seed:
-        await seed_database(db_url)
-
-
-async def lookup_vendor_bin(bin_code: str, db_url: str | None = None) -> VendorLookupResult:
+async def lookup_vendor_bin(
+    bin_code: str,
+    db_url: str | None = None,
+    *,
+    session: AsyncSession | None = None,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
+) -> VendorLookupResult:
     """Look up a KZ vendor BIN in the synthetic registry DB."""
-    resolved_url = db_url or settings.database_url
     cleaned = bin_code.strip()
-    await _ensure_seeded(resolved_url, VendorRow)
 
-    engine = create_async_engine_for_url(resolved_url)
-    session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-    try:
-        async with session_factory() as session:
-            row = await session.get(VendorRow, cleaned)
-            if row is None:
-                return VendorLookupResult(
-                    bin=cleaned,
-                    found=False,
-                    legal_name=None,
-                    status="unknown",
-                    risk_flag=True,
-                    source="synthetic_registry",
-                )
-            return VendorLookupResult(
-                bin=row.bin,
-                found=True,
-                legal_name=row.legal_name,
-                status=row.status,
-                risk_flag=row.risk_flag,
-                source="synthetic_registry",
-            )
-    finally:
-        await engine.dispose()
+    if session is not None:
+        row = await session.get(VendorRow, cleaned)
+    else:
+        factory = session_factory
+        if factory is None:
+            resolved_url = db_url or settings.database_url
+            await ensure_database_seeded(resolved_url)
+            factory = get_session_factory(resolved_url)
+        async with factory() as db_session:
+            row = await db_session.get(VendorRow, cleaned)
+
+    if row is None:
+        return VendorLookupResult(
+            bin=cleaned,
+            found=False,
+            legal_name=None,
+            status="unknown",
+            risk_flag=True,
+            source="synthetic_registry",
+        )
+    return VendorLookupResult(
+        bin=row.bin,
+        found=True,
+        legal_name=row.legal_name,
+        status=row.status,
+        risk_flag=row.risk_flag,
+        source="synthetic_registry",
+    )
 
 
 def _tokenize(text: str) -> list[str]:
@@ -186,22 +176,26 @@ async def search_policy_clauses(
     query: str,
     top_k: int = 3,
     db_url: str | None = None,
+    *,
+    session: AsyncSession | None = None,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
 ) -> list[dict[str, str]]:
     """Hybrid retrieval (lexical token overlap + char 3-gram cosine) fused via RRF."""
-    resolved_url = db_url or settings.database_url
-    await _ensure_seeded(resolved_url, PolicyClauseRow)
-
     query_tokens = set(_tokenize(query))
     query_vec = _char_ngrams(query, n=3)
 
-    engine = create_async_engine_for_url(resolved_url)
-    session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-    try:
-        async with session_factory() as session:
-            result = await session.execute(select(PolicyClauseRow))
+    if session is not None:
+        result = await session.execute(select(PolicyClauseRow))
+        rows = list(result.scalars().all())
+    else:
+        factory = session_factory
+        if factory is None:
+            resolved_url = db_url or settings.database_url
+            await ensure_database_seeded(resolved_url)
+            factory = get_session_factory(resolved_url)
+        async with factory() as db_session:
+            result = await db_session.execute(select(PolicyClauseRow))
             rows = list(result.scalars().all())
-    finally:
-        await engine.dispose()
 
     if not rows:
         return []

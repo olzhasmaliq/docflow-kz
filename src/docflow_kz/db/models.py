@@ -11,6 +11,10 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
+_ENGINES: dict[str, AsyncEngine] = {}
+_SESSION_FACTORIES: dict[str, async_sessionmaker[AsyncSession]] = {}
+_SEEDED_URLS: set[str] = set()
+
 
 def _utc_now() -> datetime:
     return datetime.now(UTC)
@@ -65,19 +69,59 @@ def create_async_engine_for_url(db_url: str) -> AsyncEngine:
     return create_async_engine(db_url, **kwargs)
 
 
+def get_engine(db_url: str) -> AsyncEngine:
+    """Return a cached AsyncEngine for db_url, creating one if needed."""
+    engine = _ENGINES.get(db_url)
+    if engine is None:
+        engine = create_async_engine_for_url(db_url)
+        _ENGINES[db_url] = engine
+    return engine
+
+
 def get_session_factory(db_url: str) -> async_sessionmaker[AsyncSession]:
-    """Return an async session factory bound to an engine for db_url."""
-    engine = create_async_engine_for_url(db_url)
-    return async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    """Return a cached async session factory bound to the shared engine for db_url."""
+    factory = _SESSION_FACTORIES.get(db_url)
+    if factory is None:
+        engine = get_engine(db_url)
+        factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+        _SESSION_FACTORIES[db_url] = factory
+    return factory
 
 
-async def init_db(db_url: str) -> None:
-    """Create all ORM tables idempotently (enabling pgvector on PostgreSQL)."""
-    engine = create_async_engine_for_url(db_url)
-    try:
-        async with engine.begin() as conn:
-            if db_url.startswith("postgresql"):
-                await conn.exec_driver_sql("CREATE EXTENSION IF NOT EXISTS vector")
-            await conn.run_sync(Base.metadata.create_all)
-    finally:
+def is_db_seeded(db_url: str) -> bool:
+    """Return whether db_url has already been seeded in this process."""
+    return db_url in _SEEDED_URLS
+
+
+def mark_db_seeded(db_url: str) -> None:
+    """Mark db_url as seeded in this process."""
+    _SEEDED_URLS.add(db_url)
+
+
+async def dispose_engine(db_url: str) -> None:
+    """Dispose and evict the cached AsyncEngine and session factory for db_url."""
+    _SESSION_FACTORIES.pop(db_url, None)
+    _SEEDED_URLS.discard(db_url)
+    engine = _ENGINES.pop(db_url, None)
+    if engine is not None:
         await engine.dispose()
+
+
+async def dispose_all_engines() -> None:
+    """Dispose and evict all cached AsyncEngine instances."""
+    urls = list(_ENGINES.keys())
+    _SESSION_FACTORIES.clear()
+    _SEEDED_URLS.clear()
+    for url in urls:
+        engine = _ENGINES.pop(url, None)
+        if engine is not None:
+            await engine.dispose()
+
+
+async def init_db(db_url: str, *, engine: AsyncEngine | None = None) -> None:
+    """Create all ORM tables idempotently using the shared engine."""
+    active_engine = engine or get_engine(db_url)
+    async with active_engine.begin() as conn:
+        if db_url.startswith("postgresql"):
+            await conn.exec_driver_sql("CREATE EXTENSION IF NOT EXISTS vector")
+        await conn.run_sync(Base.metadata.create_all)

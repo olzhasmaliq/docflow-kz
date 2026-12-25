@@ -10,6 +10,8 @@ from langgraph.graph import END, START, StateGraph
 
 from docflow_kz.agent.llm import LLMFailClosedError, review_redacted_document
 from docflow_kz.config import settings
+from docflow_kz.db.models import get_session_factory
+from docflow_kz.db.seed import ensure_database_seeded
 from docflow_kz.extract.pdf_parser import (
     extract_pdf_bytes,
     find_citation,
@@ -232,91 +234,112 @@ async def _verify_node(state: PipelineState) -> dict[str, Any]:
     findings = list(state.get("findings", []))
     trace = list(state.get("tool_trace", []))
 
-    # 1. Vendor BIN registry lookup
-    t0 = time.perf_counter()
-    vendor_check = await lookup_vendor_bin(parsed.vendor_bin, db_url=db_url)
-    trace.append(
-        ToolTraceEntry(
-            tool="lookup_vendor_bin",
-            args={"bin": parsed.vendor_bin},
-            ok=vendor_check.found and not vendor_check.risk_flag,
-            duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-            summary=(
-                f"found={vendor_check.found}, status={vendor_check.status}, "
-                f"risk_flag={vendor_check.risk_flag}"
-            ),
-        )
-    )
-    if not vendor_check.found:
-        findings.append(
-            Finding(
-                code="VENDOR_UNKNOWN",
-                severity=Severity.CRITICAL,
-                message=(
-                    f"Vendor BIN '{parsed.vendor_bin or 'missing'}' was not found "
-                    "in the synthetic counterparty registry."
-                ),
-                citation=find_citation(extracted, parsed.vendor_bin) if parsed.vendor_bin else None,
-            )
-        )
-    elif vendor_check.risk_flag or vendor_check.status != "active":
-        findings.append(
-            Finding(
-                code="VENDOR_RISK",
-                severity=Severity.CRITICAL,
-                message=(
-                    f"Counterparty {vendor_check.legal_name or parsed.vendor_bin} "
-                    f"has risk status '{vendor_check.status}'."
-                ),
-                citation=find_citation(extracted, parsed.vendor_bin) if parsed.vendor_bin else None,
-            )
-        )
+    resolved_db_url = db_url or settings.database_url
+    await ensure_database_seeded(resolved_db_url)
+    session_factory = get_session_factory(resolved_db_url)
 
-    # 2. Deterministic invoice math check
-    t0 = time.perf_counter()
-    math_check = verify_invoice_math(parsed, default_vat_rate=parsed.stated_vat_rate)
-    trace.append(
-        ToolTraceEntry(
-            tool="verify_invoice_math",
-            args={
-                "line_items": len(parsed.line_items),
-                "vat_rate": str(parsed.stated_vat_rate),
-            },
-            ok=math_check.passed,
-            duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-            summary=(
-                f"passed={math_check.passed}, "
-                f"computed_total={math_check.computed_grand_total}, "
-                f"discrepancies={len(math_check.discrepancies)}"
-            ),
+    async with session_factory() as db_session:
+        # 1. Vendor BIN registry lookup
+        t0 = time.perf_counter()
+        vendor_check = await lookup_vendor_bin(
+            parsed.vendor_bin,
+            db_url=resolved_db_url,
+            session=db_session,
         )
-    )
-    for discrepancy in math_check.discrepancies:
-        citation = discrepancy.citation
-        if citation is None and parsed.stated_grand_total:
-            citation = find_citation(extracted, str(parsed.stated_grand_total))
-        findings.append(
-            Finding(
-                code=discrepancy.code,
-                severity=discrepancy.severity,
-                message=discrepancy.message,
-                citation=citation,
+        trace.append(
+            ToolTraceEntry(
+                tool="lookup_vendor_bin",
+                args={"bin": parsed.vendor_bin},
+                ok=vendor_check.found and not vendor_check.risk_flag,
+                duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                summary=(
+                    f"found={vendor_check.found}, status={vendor_check.status}, "
+                    f"risk_flag={vendor_check.risk_flag}"
+                ),
             )
         )
+        if not vendor_check.found:
+            findings.append(
+                Finding(
+                    code="VENDOR_UNKNOWN",
+                    severity=Severity.CRITICAL,
+                    message=(
+                        f"Vendor BIN '{parsed.vendor_bin or 'missing'}' was not found "
+                        "in the synthetic counterparty registry."
+                    ),
+                    citation=(
+                        find_citation(extracted, parsed.vendor_bin) if parsed.vendor_bin else None
+                    ),
+                )
+            )
+        elif vendor_check.risk_flag or vendor_check.status != "active":
+            findings.append(
+                Finding(
+                    code="VENDOR_RISK",
+                    severity=Severity.CRITICAL,
+                    message=(
+                        f"Counterparty {vendor_check.legal_name or parsed.vendor_bin} "
+                        f"has risk status '{vendor_check.status}'."
+                    ),
+                    citation=(
+                        find_citation(extracted, parsed.vendor_bin) if parsed.vendor_bin else None
+                    ),
+                )
+            )
 
-    # 3. Policy RAG clause search
-    t0 = time.perf_counter()
-    query = " ".join(parsed.raw_clauses) if parsed.raw_clauses else f"{parsed.doc_type} approval"
-    policy_snippets = await search_policy_clauses(query, db_url=db_url)
-    trace.append(
-        ToolTraceEntry(
-            tool="search_policy_clauses",
-            args={"query_preview": query[:80]},
-            ok=True,
-            duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-            summary=f"retrieved={len(policy_snippets)} policy snippet(s)",
+        # 2. Deterministic invoice math check
+        t0 = time.perf_counter()
+        math_check = verify_invoice_math(parsed, default_vat_rate=parsed.stated_vat_rate)
+        trace.append(
+            ToolTraceEntry(
+                tool="verify_invoice_math",
+                args={
+                    "line_items": len(parsed.line_items),
+                    "vat_rate": str(parsed.stated_vat_rate),
+                },
+                ok=math_check.passed,
+                duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                summary=(
+                    f"passed={math_check.passed}, "
+                    f"computed_total={math_check.computed_grand_total}, "
+                    f"discrepancies={len(math_check.discrepancies)}"
+                ),
+            )
         )
-    )
+        for discrepancy in math_check.discrepancies:
+            citation = discrepancy.citation
+            if citation is None and parsed.stated_grand_total:
+                citation = find_citation(extracted, str(parsed.stated_grand_total))
+            findings.append(
+                Finding(
+                    code=discrepancy.code,
+                    severity=discrepancy.severity,
+                    message=discrepancy.message,
+                    citation=citation,
+                )
+            )
+
+        # 3. Policy RAG clause search
+        t0 = time.perf_counter()
+        query = (
+            " ".join(parsed.raw_clauses)
+            if parsed.raw_clauses
+            else f"{parsed.doc_type} approval"
+        )
+        policy_snippets = await search_policy_clauses(
+            query,
+            db_url=resolved_db_url,
+            session=db_session,
+        )
+        trace.append(
+            ToolTraceEntry(
+                tool="search_policy_clauses",
+                args={"query_preview": query[:80]},
+                ok=True,
+                duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                summary=f"retrieved={len(policy_snippets)} policy snippet(s)",
+            )
+        )
 
     # 4. LLM clause review on REDACTED text only (fail-closed)
     t0 = time.perf_counter()

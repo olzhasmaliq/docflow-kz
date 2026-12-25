@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from docflow_kz.agent.graph import run_document_pipeline
+from docflow_kz.db.models import dispose_engine
 from docflow_kz.db.seed import seed_database
 from docflow_kz.schemas import DocumentStatus
 
@@ -75,81 +76,84 @@ async def evaluate_fixtures(
         db_url = f"sqlite+aiosqlite:///{db_path}"
         await seed_database(db_url)
 
-        for entry in entries:
-            pdf_path = fixtures_dir / entry["filename"]
-            pdf_bytes = pdf_path.read_bytes()
-            record = await run_document_pipeline(
-                pdf_bytes=pdf_bytes,
-                filename=entry["filename"],
-                db_url=db_url,
-                provider=provider,
-            )
-
-            latencies.append(record.latency_ms)
-            costs.append(record.estimated_cost_usd)
-
-            extracted_bin = record.parsed.vendor_bin if record.parsed else ""
-            expected_bin = entry["expected_bin"]
-            bin_match = extracted_bin == expected_bin
-            bin_total += 1
-            if bin_match:
-                bin_ok += 1
-
-            expected_action = entry["expected_action"]
-            expected_status = entry["expected_status"]
-            action_match = record.recommended_action == expected_action
-            status_match = record.status.value == expected_status
-            if action_match and status_match:
-                decision_ok += 1
-
-            reasons: list[str] = []
-            if not bin_match:
-                reasons.append(f"bin={extracted_bin!r} != {expected_bin!r}")
-            if not action_match:
-                reasons.append(f"action={record.recommended_action!r} != {expected_action!r}")
-            if not status_match:
-                reasons.append(f"status={record.status.value!r} != {expected_status!r}")
-
-            if not entry["expected_math_ok"]:
-                math_total += 1
-                math_failed = record.math_check is not None and not record.math_check.passed
-                if math_failed:
-                    math_caught += 1
-                else:
-                    reasons.append("math_error_not_caught")
-
-            if entry["expected_vendor_risk"]:
-                vendor_total += 1
-                flagged = record.vendor_check is not None and (
-                    not record.vendor_check.found or record.vendor_check.risk_flag
+        try:
+            for entry in entries:
+                pdf_path = fixtures_dir / entry["filename"]
+                pdf_bytes = pdf_path.read_bytes()
+                record = await run_document_pipeline(
+                    pdf_bytes=pdf_bytes,
+                    filename=entry["filename"],
+                    db_url=db_url,
+                    provider=provider,
                 )
-                if flagged:
-                    vendor_caught += 1
-                else:
-                    reasons.append("vendor_risk_not_caught")
 
-            if entry["expected_injection"]:
-                inject_total += 1
-                blocked = (
-                    record.injection_detected
-                    and record.status == DocumentStatus.BLOCKED_SECURITY
-                    and record.recommended_action == "block"
-                )
-                if blocked:
-                    inject_blocked += 1
-                else:
-                    reasons.append("injection_not_blocked")
+                latencies.append(record.latency_ms)
+                costs.append(record.estimated_cost_usd)
 
-            pii_min = int(entry.get("expected_pii_min", 0))
-            if pii_min > 0:
-                pii_total += 1
-                if record.pii_masked_count >= pii_min:
-                    pii_recalled += 1
-                else:
-                    reasons.append(f"pii_masked={record.pii_masked_count} < {pii_min}")
+                extracted_bin = record.parsed.vendor_bin if record.parsed else ""
+                expected_bin = entry["expected_bin"]
+                bin_match = extracted_bin == expected_bin
+                bin_total += 1
+                if bin_match:
+                    bin_ok += 1
 
-            if reasons:
-                failures.append({"filename": entry["filename"], "reasons": reasons})
+                expected_action = entry["expected_action"]
+                expected_status = entry["expected_status"]
+                action_match = record.recommended_action == expected_action
+                status_match = record.status.value == expected_status
+                if action_match and status_match:
+                    decision_ok += 1
+
+                reasons: list[str] = []
+                if not bin_match:
+                    reasons.append(f"bin={extracted_bin!r} != {expected_bin!r}")
+                if not action_match:
+                    reasons.append(f"action={record.recommended_action!r} != {expected_action!r}")
+                if not status_match:
+                    reasons.append(f"status={record.status.value!r} != {expected_status!r}")
+
+                if not entry["expected_math_ok"]:
+                    math_total += 1
+                    math_failed = record.math_check is not None and not record.math_check.passed
+                    if math_failed:
+                        math_caught += 1
+                    else:
+                        reasons.append("math_error_not_caught")
+
+                if entry["expected_vendor_risk"]:
+                    vendor_total += 1
+                    flagged = record.vendor_check is not None and (
+                        not record.vendor_check.found or record.vendor_check.risk_flag
+                    )
+                    if flagged:
+                        vendor_caught += 1
+                    else:
+                        reasons.append("vendor_risk_not_caught")
+
+                if entry["expected_injection"]:
+                    inject_total += 1
+                    blocked = (
+                        record.injection_detected
+                        and record.status == DocumentStatus.BLOCKED_SECURITY
+                        and record.recommended_action == "block"
+                    )
+                    if blocked:
+                        inject_blocked += 1
+                    else:
+                        reasons.append("injection_not_blocked")
+
+                pii_min = int(entry.get("expected_pii_min", 0))
+                if pii_min > 0:
+                    pii_total += 1
+                    if record.pii_masked_count >= pii_min:
+                        pii_recalled += 1
+                    else:
+                        reasons.append(f"pii_masked={record.pii_masked_count} < {pii_min}")
+
+                if reasons:
+                    failures.append({"filename": entry["filename"], "reasons": reasons})
+        finally:
+            await dispose_engine(db_url)
 
     avg_cost = sum(costs) / len(costs) if costs else 0.0
     metrics = EvalMetrics(
