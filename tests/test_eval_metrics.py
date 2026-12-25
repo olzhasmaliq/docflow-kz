@@ -164,3 +164,31 @@ def test_compute_subgroup_f1_separates_deterministic_and_semantic() -> None:
     assert sem.precision == 0.5
     assert sem.recall == 0.5
     assert sem.f1 == 0.5
+
+
+def test_leak_free_temperature_scaling_reduces_out_of_sample_brier_and_ece() -> None:
+    from docflow_kz.calibration import apply_temperature, fit_temperature
+
+    # Synthetic overconfident predictions: model outputs ~0.95 when true accuracy is 0.75
+    cal_confs = [0.95] * 24 + [0.85] * 6
+    cal_outcomes = [1] * 18 + [0] * 6 + [1] * 4 + [0] * 2
+
+    fit = fit_temperature(cal_confs, cal_outcomes, objective="nll")
+    assert fit.train_n == 30
+    assert fit.temperature > 1.0  # T > 1 softens overconfident log-odds
+    assert fit.fitted_brier < fit.raw_brier
+    assert fit.fitted_nll < fit.raw_nll
+
+    # Evaluate strictly out-of-sample on an unseen holdout set with same overconfidence profile
+    holdout_confs = [0.96] * 50 + [0.85] * 20
+    holdout_outcomes = [1] * 38 + [0] * 12 + [1] * 14 + [0] * 6
+
+    raw_brier = compute_brier_score(holdout_confs, holdout_outcomes)
+    raw_ece, _ = compute_ece(holdout_confs, holdout_outcomes)
+
+    scaled_holdout = apply_temperature(holdout_confs, fit.temperature)
+    cal_brier = compute_brier_score(scaled_holdout, holdout_outcomes)
+    cal_ece, _ = compute_ece(scaled_holdout, holdout_outcomes)
+
+    assert cal_brier < raw_brier
+    assert cal_ece < raw_ece

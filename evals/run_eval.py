@@ -19,6 +19,7 @@ for _p in (str(_REPO_ROOT), str(_SRC_DIR)):
 
 from docflow_kz.agent.graph import run_document_pipeline  # noqa: E402
 from docflow_kz.agent.reconcile import run_reconciliation_pipeline  # noqa: E402
+from docflow_kz.calibration import CalibrationFit, apply_temperature, fit_temperature  # noqa: E402
 from docflow_kz.db.models import dispose_engine  # noqa: E402
 from docflow_kz.db.seed import seed_database  # noqa: E402
 from docflow_kz.schemas import DocumentStatus  # noqa: E402
@@ -108,6 +109,21 @@ class SubgroupF1Metrics:
 
 
 @dataclass(frozen=True)
+class PostHocCalibrationReport:
+    temperature: float
+    fitted_on_split: str
+    fitted_train_n: int
+    raw_brier: float
+    calibrated_brier: float
+    raw_ece_10bin: float
+    calibrated_ece_10bin: float
+    calibrated_bins: list[CalibrationBin]
+    improved_brier: bool
+    improved_ece: bool
+    verdict: str
+
+
+@dataclass(frozen=True)
 class BenchmarkV2Metrics:
     provider: str
     split: str
@@ -146,6 +162,9 @@ class BenchmarkV2Metrics:
     p95_latency_ms: float
     est_cost_per_1k_usd: float
     failures: list[dict[str, Any]]
+    raw_confidences: list[float]
+    raw_outcomes: list[int]
+    post_hoc_calibration: PostHocCalibrationReport | None = None
 
 
 @dataclass(frozen=True)
@@ -709,6 +728,8 @@ async def evaluate_benchmark_v2(
     split: str = "all",
     limit: int | None = None,
     checkpoint_file: Path | None = None,
+    calibration_fit: CalibrationFit | None = None,
+    calibration_source_split: str = "calibration",
 ) -> BenchmarkV2Metrics:
     """Evaluate benchmark_v2 with 95% CIs, citation P/R, Brier score, and 10-bin ECE."""
     target_splits = _SPLIT_MAP.get(split)
@@ -963,6 +984,44 @@ async def evaluate_benchmark_v2(
     dual_rate = _ratio(total_dual_cited, total_predicted_for_dual)
     brier = compute_brier_score(confidences, outcomes)
     ece, ece_bins = compute_ece(confidences, outcomes, n_bins=10)
+    post_hoc_report: PostHocCalibrationReport | None = None
+    if calibration_fit is not None:
+        cal_probs = apply_temperature(confidences, calibration_fit.temperature)
+        cal_brier = compute_brier_score(cal_probs, outcomes)
+        cal_ece, cal_bins = compute_ece(cal_probs, outcomes, n_bins=10)
+        imp_brier = cal_brier < brier
+        imp_ece = cal_ece < ece
+        if imp_brier and imp_ece:
+            verdict = (
+                f"Improved out-of-sample on `{split}` (Brier {brier:.4f} -> {cal_brier:.4f}, "
+                f"ECE {ece:.4f} -> {cal_ece:.4f}; T={calibration_fit.temperature:.4f} fitted "
+                f"strictly on `{calibration_source_split}`, N={calibration_fit.train_n})."
+            )
+        elif imp_brier or imp_ece:
+            verdict = (
+                f"Mixed out-of-sample effect on `{split}` (Brier {brier:.4f} -> {cal_brier:.4f}, "
+                f"ECE {ece:.4f} -> {cal_ece:.4f}; T={calibration_fit.temperature:.4f} fitted "
+                f"strictly on `{calibration_source_split}`, N={calibration_fit.train_n})."
+            )
+        else:
+            verdict = (
+                f"Did NOT improve out-of-sample on `{split}` (Brier {brier:.4f} -> "
+                f"{cal_brier:.4f}, ECE {ece:.4f} -> {cal_ece:.4f}; "
+                f"T={calibration_fit.temperature:.4f})."
+            )
+        post_hoc_report = PostHocCalibrationReport(
+            temperature=calibration_fit.temperature,
+            fitted_on_split=calibration_source_split,
+            fitted_train_n=calibration_fit.train_n,
+            raw_brier=brier,
+            calibrated_brier=cal_brier,
+            raw_ece_10bin=ece,
+            calibrated_ece_10bin=cal_ece,
+            calibrated_bins=cal_bins,
+            improved_brier=imp_brier,
+            improved_ece=imp_ece,
+            verdict=verdict,
+        )
     avg_cost = sum(costs) / len(costs) if costs else 0.0
 
     return BenchmarkV2Metrics(
@@ -1003,6 +1062,9 @@ async def evaluate_benchmark_v2(
         p95_latency_ms=round(_percentile(latencies, 0.95), 2),
         est_cost_per_1k_usd=round(avg_cost * 1000.0, 4),
         failures=failures,
+        raw_confidences=confidences,
+        raw_outcomes=outcomes,
+        post_hoc_calibration=post_hoc_report,
     )
 
 
@@ -1078,6 +1140,34 @@ def format_benchmark_v2_markdown(m: BenchmarkV2Metrics) -> str:
             f"| `[{b.bin_low:.1f}, {b.bin_high:.1f}]` | {b.count} | "
             f"`{b.avg_confidence:.4f}` | `{b.avg_accuracy:.4f}` | `{b.gap:.4f}` |"
         )
+    if m.post_hoc_calibration is not None:
+        ph = m.post_hoc_calibration
+        lines.extend(
+            [
+                "",
+                "## Out-of-Sample Post-Hoc Temperature Scaling "
+                f"(T=`{ph.temperature:.4f}`, fitted strictly on `{ph.fitted_on_split}` "
+                f"N={ph.fitted_train_n})",
+                "",
+                f"- **Verdict:** {ph.verdict}",
+                "",
+                "| Metric | Raw | Post-Hoc Calibrated | Delta |",
+                "| :--- | ---: | ---: | ---: |",
+                f"| `brier_score` | `{ph.raw_brier:.4f}` | `{ph.calibrated_brier:.4f}` | "
+                f"`{ph.calibrated_brier - ph.raw_brier:+.4f}` |",
+                f"| `ece_10bin` | `{ph.raw_ece_10bin:.4f}` | `{ph.calibrated_ece_10bin:.4f}` | "
+                f"`{ph.calibrated_ece_10bin - ph.raw_ece_10bin:+.4f}` |",
+                "",
+                "| Calibrated Bin | `n_bin` | Avg Calibrated Conf | Empirical Acc | "
+                "`|Conf - Acc|` |",
+                "| :--- | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for b in ph.calibrated_bins:
+            lines.append(
+                f"| `[{b.bin_low:.1f}, {b.bin_high:.1f}]` | {b.count} | "
+                f"`{b.avg_confidence:.4f}` | `{b.avg_accuracy:.4f}` | `{b.gap:.4f}` |"
+            )
     if m.failures:
         lines.extend(["", f"## Case Mismatches ({len(m.failures)})", ""])
         for item in m.failures[:30]:
@@ -1482,6 +1572,18 @@ def _parse_args() -> argparse.Namespace:
         help="Optional JSONL checkpoint file for resumable --suite v2 runs.",
     )
     parser.add_argument(
+        "--save-calibration-params",
+        type=Path,
+        default=None,
+        help="Fit temperature T on this split (ONLY use with --split calibration) and save JSON.",
+    )
+    parser.add_argument(
+        "--calibration-params",
+        type=Path,
+        default=None,
+        help="Load fitted temperature T JSON (from calibration split) to evaluate out-of-sample.",
+    )
+    parser.add_argument(
         "--output-md",
         type=Path,
         default=None,
@@ -1498,6 +1600,21 @@ def _parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = _parse_args()
+    cal_fit: CalibrationFit | None = None
+    cal_source_split = "calibration"
+    if args.calibration_params is not None:
+        raw_cal = json.loads(args.calibration_params.read_text(encoding="utf-8"))
+        cal_source_split = str(raw_cal.get("fitted_on_split", "calibration"))
+        cal_fit = CalibrationFit(
+            temperature=float(raw_cal["temperature"]),
+            objective=raw_cal.get("objective", "nll"),
+            train_n=int(raw_cal.get("train_n", 0)),
+            raw_brier=float(raw_cal.get("raw_brier", 0.0)),
+            fitted_brier=float(raw_cal.get("fitted_brier", 0.0)),
+            raw_nll=float(raw_cal.get("raw_nll", 0.0)),
+            fitted_nll=float(raw_cal.get("fitted_nll", 0.0)),
+        )
+
     if args.suite == "v2":
         v2_metrics = asyncio.run(
             evaluate_benchmark_v2(
@@ -1505,8 +1622,29 @@ def main() -> int:
                 split=args.split,
                 limit=args.limit,
                 checkpoint_file=args.checkpoint_file,
+                calibration_fit=cal_fit,
+                calibration_source_split=cal_source_split,
             )
         )
+        if args.save_calibration_params is not None:
+            if args.split != "calibration":
+                raise SystemExit(
+                    "Refusing to fit calibration on non-calibration split "
+                    f"'{args.split}' (leak-free rule requires --split calibration)."
+                )
+            fitted = fit_temperature(
+                v2_metrics.raw_confidences,
+                v2_metrics.raw_outcomes,
+                objective="nll",
+            )
+            args.save_calibration_params.parent.mkdir(parents=True, exist_ok=True)
+            args.save_calibration_params.write_text(
+                json.dumps(
+                    {**asdict(fitted), "fitted_on_split": args.split},
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
         v2_md = format_benchmark_v2_markdown(v2_metrics)
         print(v2_md)
         if args.output_md is not None:
@@ -1592,6 +1730,7 @@ __all__ = [
     "EvalMetrics",
     "FullEvalBundle",
     "NuancedEvalMetrics",
+    "PostHocCalibrationReport",
     "ReconciliationEvalMetrics",
     "SubgroupF1Metrics",
     "bootstrap_f1_ci",
