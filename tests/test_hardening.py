@@ -585,3 +585,27 @@ async def test_pipeline_invokes_all_verification_tools_through_fastmcp_client(tm
         "mcp:tool_verify_invoice_math",
         "mcp:tool_search_policy_clauses",
     }.issubset(traced)
+
+
+@pytest.mark.asyncio
+async def test_heldout_reportlab_suite_and_benign_fp_metrics():
+    import sys
+
+    repo_root = Path(__file__).resolve().parent.parent
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+
+    from evals.run_eval import evaluate_benign_clauses, evaluate_fixtures
+
+    heldout_dir = repo_root / "evals" / "heldout"
+    metrics, failures = await evaluate_fixtures(heldout_dir, provider="mock")
+    assert metrics.total_fixtures >= 10
+    assert failures == []
+    assert metrics.overall_decision_accuracy == 1.0
+
+    total, fp_count, fp_rate = evaluate_benign_clauses(
+        repo_root / "evals" / "fixtures" / "benign_clauses.txt"
+    )
+    assert total >= 40
+    assert fp_count == 0
+    assert fp_rate == 0.0

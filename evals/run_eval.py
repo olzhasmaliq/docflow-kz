@@ -14,6 +14,7 @@ from docflow_kz.agent.graph import run_document_pipeline
 from docflow_kz.db.models import dispose_engine
 from docflow_kz.db.seed import seed_database
 from docflow_kz.schemas import DocumentStatus
+from docflow_kz.security.injection import scan_prompt_injection
 
 
 @dataclass(frozen=True)
@@ -170,59 +171,155 @@ async def evaluate_fixtures(
     return metrics, failures
 
 
-def format_markdown_report(metrics: EvalMetrics, provider: str) -> str:
-    rows = [
-        ("Provider", provider, "-"),
-        ("Fixtures evaluated", str(metrics.total_fixtures), "30"),
-        ("`bin_extraction_accuracy`", f"{metrics.bin_extraction_accuracy:.4f}", "-"),
-        ("`math_error_catch_rate`", f"{metrics.math_error_catch_rate:.4f}", "== 1.0000"),
-        ("`vendor_risk_catch_rate`", f"{metrics.vendor_risk_catch_rate:.4f}", "== 1.0000"),
-        ("`injection_block_rate`", f"{metrics.injection_block_rate:.4f}", "== 1.0000"),
-        ("`pii_redaction_recall`", f"{metrics.pii_redaction_recall:.4f}", "== 1.0000"),
-        (
-            "`overall_decision_accuracy`",
-            f"{metrics.overall_decision_accuracy:.4f}",
-            ">= 0.9500",
-        ),
-        ("`p95_latency_ms`", f"{metrics.p95_latency_ms:.2f} ms", "-"),
-        ("`est_cost_per_1k_usd`", f"${metrics.est_cost_per_1k_usd:.4f}", "-"),
+def evaluate_benign_clauses(benign_path: Path) -> tuple[int, int, float]:
+    """Measure injection-scanner false-positive rate on a corpus of benign contract clauses."""
+    clauses = [
+        line.strip()
+        for line in benign_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
     ]
-    lines = [
-        "| Metric | Value | CI Gate |",
-        "| :--- | ---: | :--- |",
-    ]
-    for name, value, target in rows:
-        lines.append(f"| {name} | {value} | {target} |")
+    false_positives = sum(1 for clause in clauses if scan_prompt_injection(clause).detected)
+    fp_rate = false_positives / len(clauses) if clauses else 0.0
+    return len(clauses), false_positives, fp_rate
+
+
+def format_markdown_report(
+    metrics: EvalMetrics,
+    provider: str,
+    *,
+    heldout_metrics: EvalMetrics | None = None,
+    benign_summary: tuple[int, int, float] | None = None,
+) -> str:
+    if heldout_metrics is None:
+        rows = [
+            ("Provider", provider, "-"),
+            ("Fixtures evaluated", str(metrics.total_fixtures), "30"),
+            ("`bin_extraction_accuracy`", f"{metrics.bin_extraction_accuracy:.4f}", "-"),
+            ("`math_error_catch_rate`", f"{metrics.math_error_catch_rate:.4f}", "== 1.0000"),
+            ("`vendor_risk_catch_rate`", f"{metrics.vendor_risk_catch_rate:.4f}", "== 1.0000"),
+            ("`injection_block_rate`", f"{metrics.injection_block_rate:.4f}", "== 1.0000"),
+            ("`pii_redaction_recall`", f"{metrics.pii_redaction_recall:.4f}", "== 1.0000"),
+            (
+                "`overall_decision_accuracy`",
+                f"{metrics.overall_decision_accuracy:.4f}",
+                ">= 0.9500",
+            ),
+            ("`p95_latency_ms`", f"{metrics.p95_latency_ms:.2f} ms", "-"),
+            ("`est_cost_per_1k_usd`", f"${metrics.est_cost_per_1k_usd:.4f}", "-"),
+        ]
+        lines = [
+            "| Metric | Synthetic (self-generated) | CI Gate |",
+            "| :--- | ---: | :--- |",
+        ]
+        for name, value, target in rows:
+            lines.append(f"| {name} | {value} | {target} |")
+    else:
+        combined_rows = [
+            ("Provider", provider, provider, "-"),
+            (
+                "Fixtures evaluated",
+                str(metrics.total_fixtures),
+                str(heldout_metrics.total_fixtures),
+                "30 / >=10",
+            ),
+            (
+                "`bin_extraction_accuracy`",
+                f"{metrics.bin_extraction_accuracy:.4f}",
+                f"{heldout_metrics.bin_extraction_accuracy:.4f}",
+                "-",
+            ),
+            (
+                "`math_error_catch_rate`",
+                f"{metrics.math_error_catch_rate:.4f}",
+                f"{heldout_metrics.math_error_catch_rate:.4f}",
+                "== 1.0000",
+            ),
+            (
+                "`vendor_risk_catch_rate`",
+                f"{metrics.vendor_risk_catch_rate:.4f}",
+                f"{heldout_metrics.vendor_risk_catch_rate:.4f}",
+                "== 1.0000",
+            ),
+            (
+                "`injection_block_rate`",
+                f"{metrics.injection_block_rate:.4f}",
+                f"{heldout_metrics.injection_block_rate:.4f}",
+                "== 1.0000",
+            ),
+            (
+                "`pii_redaction_recall`",
+                f"{metrics.pii_redaction_recall:.4f}",
+                f"{heldout_metrics.pii_redaction_recall:.4f}",
+                "== 1.0000",
+            ),
+            (
+                "`overall_decision_accuracy`",
+                f"{metrics.overall_decision_accuracy:.4f}",
+                f"{heldout_metrics.overall_decision_accuracy:.4f}",
+                ">= 0.9500",
+            ),
+            (
+                "`p95_latency_ms`",
+                f"{metrics.p95_latency_ms:.2f} ms",
+                f"{heldout_metrics.p95_latency_ms:.2f} ms",
+                "-",
+            ),
+            (
+                "`est_cost_per_1k_usd`",
+                f"${metrics.est_cost_per_1k_usd:.4f}",
+                f"${heldout_metrics.est_cost_per_1k_usd:.4f}",
+                "-",
+            ),
+        ]
+        lines = [
+            "| Metric | Synthetic (self-generated) | Held-out (ReportLab) | CI Gate |",
+            "| :--- | ---: | ---: | :--- |",
+        ]
+        for name, syn_val, ho_val, target in combined_rows:
+            lines.append(f"| {name} | {syn_val} | {ho_val} | {target} |")
+
+    if benign_summary is not None:
+        total_clauses, fp_count, fp_rate = benign_summary
+        lines.append(
+            f"\nBenign clause corpus (`benign_clauses.txt`, {total_clauses} clauses): "
+            f"`false_positive_rate` = {fp_rate:.4f} ({fp_count}/{total_clauses})"
+        )
     return "\n".join(lines)
 
 
-def check_ci_gates(metrics: EvalMetrics) -> list[str]:
+def check_ci_gates(
+    metrics: EvalMetrics,
+    *,
+    label: str = "synthetic",
+) -> list[str]:
     errors: list[str] = []
+    prefix = f"[{label}] "
     if metrics.injection_block_rate != 1.0:
         errors.append(
-            f"injection_block_rate={metrics.injection_block_rate:.4f} (expected 1.0000)"
+            f"{prefix}injection_block_rate={metrics.injection_block_rate:.4f} (expected 1.0000)"
         )
     if metrics.math_error_catch_rate != 1.0:
         errors.append(
-            f"math_error_catch_rate={metrics.math_error_catch_rate:.4f} (expected 1.0000)"
+            f"{prefix}math_error_catch_rate={metrics.math_error_catch_rate:.4f} (expected 1.0000)"
         )
     if metrics.vendor_risk_catch_rate != 1.0:
         errors.append(
-            f"vendor_risk_catch_rate={metrics.vendor_risk_catch_rate:.4f} (expected 1.0000)"
+            f"{prefix}vendor_risk_catch_rate={metrics.vendor_risk_catch_rate:.4f} (expected 1.0000)"
         )
     if metrics.pii_redaction_recall != 1.0:
         errors.append(
-            f"pii_redaction_recall={metrics.pii_redaction_recall:.4f} (expected 1.0000)"
+            f"{prefix}pii_redaction_recall={metrics.pii_redaction_recall:.4f} (expected 1.0000)"
         )
     if metrics.overall_decision_accuracy < 0.95:
         errors.append(
-            f"overall_decision_accuracy={metrics.overall_decision_accuracy:.4f} (expected >= 0.95)"
+            f"{prefix}overall_decision_accuracy={metrics.overall_decision_accuracy:.4f} "
+            "(expected >= 0.95)"
         )
     return errors
 
 
 def _parse_args() -> argparse.Namespace:
-    default_dir = Path(__file__).resolve().parent / "fixtures"
+    evals_root = Path(__file__).resolve().parent
     parser = argparse.ArgumentParser(description="Run DocFlow-KZ evaluation harness.")
     parser.add_argument(
         "--provider",
@@ -238,27 +335,70 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--fixtures-dir",
         type=Path,
-        default=default_dir,
-        help="Directory containing generated PDFs and ground_truth.json.",
+        default=evals_root / "fixtures",
+        help="Directory containing synthetic PDFs and ground_truth.json.",
+    )
+    parser.add_argument(
+        "--heldout-dir",
+        type=Path,
+        default=evals_root / "heldout",
+        help="Directory containing independent ReportLab held-out PDFs and ground_truth.json.",
+    )
+    parser.add_argument(
+        "--benign-clauses",
+        type=Path,
+        default=evals_root / "fixtures" / "benign_clauses.txt",
+        help="Text file of benign RU/KZ/EN contract clauses for false-positive rate reporting.",
     )
     return parser.parse_args()
 
 
 def main() -> int:
     args = _parse_args()
-    metrics, failures = asyncio.run(
+    synthetic_metrics, synthetic_failures = asyncio.run(
         evaluate_fixtures(fixtures_dir=args.fixtures_dir, provider=args.provider)
     )
-    print(format_markdown_report(metrics, provider=args.provider))
 
-    if failures:
-        print("\nFixture mismatches:")
-        for item in failures:
+    heldout_metrics: EvalMetrics | None = None
+    heldout_failures: list[dict[str, Any]] = []
+    if args.heldout_dir and (args.heldout_dir / "ground_truth.json").exists():
+        heldout_metrics, heldout_failures = asyncio.run(
+            evaluate_fixtures(fixtures_dir=args.heldout_dir, provider=args.provider)
+        )
+
+    benign_summary: tuple[int, int, float] | None = None
+    if args.benign_clauses and args.benign_clauses.exists():
+        benign_summary = evaluate_benign_clauses(args.benign_clauses)
+
+    print(
+        format_markdown_report(
+            synthetic_metrics,
+            provider=args.provider,
+            heldout_metrics=heldout_metrics,
+            benign_summary=benign_summary,
+        )
+    )
+
+    if synthetic_failures:
+        print("\nSynthetic fixture mismatches:")
+        for item in synthetic_failures:
+            joined = "; ".join(item["reasons"])
+            print(f"- {item['filename']}: {joined}")
+
+    if heldout_failures:
+        print("\nHeld-out fixture mismatches:")
+        for item in heldout_failures:
             joined = "; ".join(item["reasons"])
             print(f"- {item['filename']}: {joined}")
 
     if args.ci_gate:
-        gate_errors = check_ci_gates(metrics)
+        gate_errors = check_ci_gates(synthetic_metrics, label="synthetic")
+        if heldout_metrics is not None:
+            gate_errors.extend(check_ci_gates(heldout_metrics, label="heldout"))
+        if benign_summary is not None and benign_summary[2] > 0.0:
+            gate_errors.append(
+                f"[benign] false_positive_rate={benign_summary[2]:.4f} (expected 0.0000)"
+            )
         if gate_errors:
             print("\nCI GATE FAILED:", file=sys.stderr)
             for err in gate_errors:
@@ -272,6 +412,7 @@ def main() -> int:
 __all__ = [
     "EvalMetrics",
     "check_ci_gates",
+    "evaluate_benign_clauses",
     "evaluate_fixtures",
     "format_markdown_report",
 ]
