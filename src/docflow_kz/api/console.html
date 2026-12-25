@@ -17,10 +17,21 @@
     }
     .wrap { max-width: 1080px; margin: 0 auto; }
     .hdr {
-      display: flex; justify-content: space-between; align-items: center;
+      display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
       padding: 18px 22px; background: var(--card); border: 1px solid var(--border);
       border-radius: 14px; margin-bottom: 18px;
     }
+    .hdr-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .token-input {
+      background: var(--tile); color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 8px 10px; font-family: inherit; font-size: 12px; width: 190px;
+    }
+    .token-input:focus { outline: none; border-color: var(--accent); }
+    .auth-notice {
+      display: none; padding: 10px 14px; margin-bottom: 16px; border-radius: 10px;
+      background: #2c0d10; color: var(--bright); border: 1px solid #6b141a; font-size: 12px;
+    }
+    .auth-notice.visible { display: block; }
     .title { font-size: 18px; font-weight: 700; display: flex; align-items: center; gap: 10px; }
     .dot { width: 12px; height: 12px; border-radius: 3px; background: var(--bright); }
     .sub { font-size: 12px; color: var(--muted); }
@@ -70,10 +81,22 @@
   <div class="hdr">
     <div>
       <div class="title"><span class="dot"></span>DocFlow-KZ · Approval Console</div>
-      <div class="sub">LangGraph + FastMCP + KZ PII Redaction + EN/RU/KZ Injection Shield</div>
+      <div class="sub">LangGraph + FastMCP + KZ PII Redaction + EN/RU/KZ Injection Heuristic</div>
     </div>
-    <a href="/docs" class="btn btn-ghost" style="text-decoration:none;font-size:12px">OpenAPI /docs</a>
+    <div class="hdr-actions">
+      <input
+        type="password"
+        id="apiTokenInput"
+        class="token-input"
+        placeholder="API token (optional)"
+        autocomplete="off"
+        aria-label="API authentication token"
+      />
+      <button type="button" class="btn btn-ghost" id="applyTokenBtn" style="padding:8px 12px;font-size:12px">Apply</button>
+      <a href="/docs" class="btn btn-ghost" style="text-decoration:none;font-size:12px">OpenAPI /docs</a>
+    </div>
   </div>
+  <div id="authNotice" class="auth-notice" role="alert"></div>
 
   <div class="grid">
     <div class="card">
@@ -103,6 +126,7 @@
 </div>
 
 <script>
+const TOKEN_STORAGE_KEY = 'docflow_api_token';
 let selectedFile = null;
 const dropZone = document.getElementById('dropZone');
 const fileInput = document.getElementById('fileInput');
@@ -110,6 +134,66 @@ const uploadBtn = document.getElementById('uploadBtn');
 const fileLabel = document.getElementById('fileLabel');
 const detailPane = document.getElementById('detailPane');
 const recentList = document.getElementById('recentList');
+const apiTokenInput = document.getElementById('apiTokenInput');
+const applyTokenBtn = document.getElementById('applyTokenBtn');
+const authNotice = document.getElementById('authNotice');
+
+function getStoredToken() {
+  try {
+    return (window.sessionStorage.getItem(TOKEN_STORAGE_KEY) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+function saveToken(value) {
+  const trimmed = (value || '').trim();
+  try {
+    if (trimmed) {
+      window.sessionStorage.setItem(TOKEN_STORAGE_KEY, trimmed);
+    } else {
+      window.sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // sessionStorage unavailable
+  }
+}
+
+function authHeaders(extra) {
+  const headers = Object.assign({}, extra || {});
+  const token = getStoredToken();
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+  }
+  return headers;
+}
+
+function showAuthPrompt(status, detail) {
+  const prefix = status === 403 ? 'Invalid API token (HTTP 403).' : 'Authentication required (HTTP 401).';
+  authNotice.textContent = `${prefix} Enter your API token in the header and click Apply.${detail ? ' ' + detail : ''}`;
+  authNotice.classList.add('visible');
+}
+
+function clearAuthPrompt() {
+  authNotice.textContent = '';
+  authNotice.classList.remove('visible');
+}
+
+apiTokenInput.value = getStoredToken();
+
+function applyTokenAndReload() {
+  saveToken(apiTokenInput.value);
+  clearAuthPrompt();
+  loadRecent();
+}
+
+applyTokenBtn.addEventListener('click', applyTokenAndReload);
+apiTokenInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    applyTokenAndReload();
+  }
+});
 
 function isPdfFile(file) {
   if (!file) return false;
@@ -220,11 +304,16 @@ function renderDetail(rec) {
 async function decide(id, decision) {
   const res = await fetch(`/approvals/${encodeURIComponent(id)}/decide`, {
     method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({decision, reviewer: 'web_reviewer', note: 'Reviewed via console'})
+    headers: authHeaders({'Content-Type': 'application/json'}),
+    body: JSON.stringify({decision, note: 'Reviewed via console'})
   });
-  const data = await res.json();
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401 || res.status === 403) {
+    showAuthPrompt(res.status, data.detail || '');
+    return;
+  }
   if (!res.ok) { alert(data.detail || 'Action blocked'); return; }
+  clearAuthPrompt();
   renderDetail(data);
   loadRecent();
 }
@@ -235,18 +324,37 @@ uploadBtn.addEventListener('click', async () => {
   uploadBtn.textContent = 'Auditing...';
   const fd = new FormData();
   fd.append('file', selectedFile);
-  const res = await fetch('/documents/ingest', { method: 'POST', body: fd });
-  const data = await res.json();
+  const res = await fetch('/documents/ingest', {
+    method: 'POST',
+    headers: authHeaders(),
+    body: fd
+  });
+  const data = await res.json().catch(() => ({}));
   uploadBtn.textContent = 'Run Audit Pipeline';
   uploadBtn.disabled = false;
+  if (res.status === 401 || res.status === 403) {
+    showAuthPrompt(res.status, data.detail || '');
+    return;
+  }
   if (!res.ok) { alert(data.detail || 'Upload failed'); return; }
+  clearAuthPrompt();
   renderDetail(data);
   loadRecent();
 });
 
 async function loadRecent() {
-  const res = await fetch('/documents');
-  const list = await res.json();
+  const res = await fetch('/documents', { headers: authHeaders() });
+  const list = await res.json().catch(() => ({}));
+  if (res.status === 401 || res.status === 403) {
+    showAuthPrompt(res.status, list.detail || '');
+    recentList.textContent = 'Enter an API token above to load audit records.';
+    return;
+  }
+  if (!res.ok || !Array.isArray(list)) {
+    recentList.textContent = 'Unable to load recent documents.';
+    return;
+  }
+  clearAuthPrompt();
   if (!list.length) { recentList.textContent = 'No documents audited yet.'; return; }
   recentList.innerHTML = list.slice(0, 8).map(r => `
     <div class="item js-recent-item" data-doc-id="${esc(r.document_id)}">
@@ -265,8 +373,16 @@ async function loadRecent() {
 }
 
 async function loadOne(id) {
-  const res = await fetch(`/documents/${encodeURIComponent(id)}`);
-  if (res.ok) renderDetail(await res.json());
+  const res = await fetch(`/documents/${encodeURIComponent(id)}`, { headers: authHeaders() });
+  if (res.status === 401 || res.status === 403) {
+    const data = await res.json().catch(() => ({}));
+    showAuthPrompt(res.status, data.detail || '');
+    return;
+  }
+  if (res.ok) {
+    clearAuthPrompt();
+    renderDetail(await res.json());
+  }
 }
 loadRecent();
 </script>

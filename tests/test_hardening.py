@@ -141,6 +141,12 @@ async def test_reviewer_ui_and_checkpoint_endpoint(tmp_path: Path):
         assert "dragover" in ui_res.text
         assert "data-doc-id=" in ui_res.text
         assert "onclick=" not in ui_res.text
+        assert "onchange=" not in ui_res.text
+        assert 'type="password"' in ui_res.text
+        assert 'id="apiTokenInput"' in ui_res.text
+        assert "sessionStorage" in ui_res.text
+        assert "headers['Authorization'] = `Bearer ${token}`" in ui_res.text
+        assert "res.status === 401 || res.status === 403" in ui_res.text
 
         ing = await client.post(
             "/documents/ingest",
