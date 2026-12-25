@@ -374,3 +374,14 @@ async def test_default_vat_rate_setting_controls_verification_when_omitted(
     assert rec_explicit.parsed.stated_vat_rate == Decimal("0.12")
     assert rec_explicit.math_check is not None
     assert rec_explicit.math_check.passed is True
+
+
+@pytest.mark.asyncio
+async def test_fastmcp_streamable_http_health_route():
+    http_app = mcp.http_app(transport="streamable-http")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=http_app), base_url="http://mcp-test"
+    ) as client:
+        res = await client.get("/health")
+        assert res.status_code == 200
+        assert res.json() == {"status": "ok", "service": "docflow-kz-mcp"}

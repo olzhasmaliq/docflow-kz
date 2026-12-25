@@ -154,6 +154,4 @@ async def init_db(db_url: str, *, engine: AsyncEngine | None = None) -> None:
     """Create all ORM tables idempotently using the shared engine."""
     active_engine = engine or get_engine(db_url)
     async with active_engine.begin() as conn:
-        if db_url.startswith("postgresql"):
-            await conn.exec_driver_sql("CREATE EXTENSION IF NOT EXISTS vector")
         await conn.run_sync(Base.metadata.create_all)

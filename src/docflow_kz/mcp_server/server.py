@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import argparse
 import math
+import os
 import re
 from collections import Counter
 from decimal import ROUND_HALF_UP, Decimal
@@ -8,6 +10,8 @@ from decimal import ROUND_HALF_UP, Decimal
 from fastmcp import FastMCP
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 
 from docflow_kz.config import settings
 from docflow_kz.db.models import PolicyClauseRow, VendorRow, get_session_factory
@@ -240,6 +244,12 @@ async def search_policy_clauses(
 mcp = FastMCP("docflow-kz")
 
 
+@mcp.custom_route("/health", methods=["GET"])
+async def mcp_health(_request: Request) -> JSONResponse:
+    """Liveness endpoint for container healthchecks when running over HTTP/SSE."""
+    return JSONResponse({"status": "ok", "service": "docflow-kz-mcp"})
+
+
 @mcp.tool()
 async def tool_lookup_vendor_bin(bin_code: str) -> dict[str, object]:
     """Read-only lookup of a Kazakhstan vendor BIN in the synthetic registry."""
@@ -266,5 +276,31 @@ async def tool_search_policy_clauses(query: str, top_k: int = 3) -> list[dict[st
     return await search_policy_clauses(query=query, top_k=top_k)
 
 
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Run the DocFlow-KZ FastMCP tool server.")
+    parser.add_argument(
+        "--transport",
+        choices=("stdio", "streamable-http", "sse", "http"),
+        default=os.getenv("MCP_TRANSPORT", "stdio"),
+        help="MCP transport protocol (default: stdio; use streamable-http in Docker).",
+    )
+    parser.add_argument(
+        "--host",
+        default=os.getenv("MCP_HOST", "0.0.0.0"),
+        help="Bind host for HTTP/SSE transports.",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=int(os.getenv("MCP_PORT", "8001")),
+        help="Bind port for HTTP/SSE transports.",
+    )
+    args = parser.parse_args()
+    if args.transport == "stdio":
+        mcp.run(transport="stdio")
+    else:
+        mcp.run(transport=args.transport, host=args.host, port=args.port)
+
+
 if __name__ == "__main__":
-    mcp.run()
+    main()

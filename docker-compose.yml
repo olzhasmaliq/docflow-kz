@@ -1,6 +1,6 @@
 services:
   db:
-    image: pgvector/pgvector:pg16
+    image: postgres:16
     environment:
       POSTGRES_USER: docflow
       POSTGRES_PASSWORD: docflow
@@ -24,6 +24,17 @@ services:
     depends_on:
       db:
         condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
     command: ["uvicorn", "docflow_kz.api.main:app", "--host", "0.0.0.0", "--port", "8000"]
 
   mcp:
@@ -32,7 +43,34 @@ services:
       - .env.example
     environment:
       DATABASE_URL: postgresql+asyncpg://docflow:docflow@db:5432/docflow
+      MCP_TRANSPORT: streamable-http
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: "8001"
+    ports:
+      - "8001:8001"
     depends_on:
       db:
         condition: service_healthy
-    command: ["python", "-m", "docflow_kz.mcp_server.server"]
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=3)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    command:
+      [
+        "python",
+        "-m",
+        "docflow_kz.mcp_server.server",
+        "--transport",
+        "streamable-http",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8001",
+      ]

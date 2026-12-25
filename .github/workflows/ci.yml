@@ -23,12 +23,12 @@ jobs:
       - name: Run 30-document offline eval gate
         run: uv run python evals/run_eval.py --provider mock --ci-gate
 
-  postgres-pgvector-integration:
-    name: Real PostgreSQL 16 + pgvector Integration
+  postgres-integration:
+    name: Real PostgreSQL 16 Integration
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: pgvector/pgvector:pg16
+        image: postgres:16
         env:
           POSTGRES_USER: docflow
           POSTGRES_PASSWORD: docflow
@@ -47,14 +47,15 @@ jobs:
           python-version: "3.12"
       - name: Install dependencies
         run: uv sync --extra dev
-      - name: Run Postgres + pgvector integration test
+      - name: Run PostgreSQL 16 integration test
         env:
           DATABASE_URL: postgresql+asyncpg://docflow:docflow@localhost:5432/docflow
         run: |
           uv run python -c "
           import asyncio, pathlib
           from docflow_kz.db.seed import seed_database
-          from docflow_kz.agent.graph import run_document_pipeline
+          from docflow_kz.db.models import dispose_engine
+          from docflow_kz.agent.graph import get_checkpoint_state, run_document_pipeline
           from docflow_kz.config import settings
 
           async def main():
@@ -63,10 +64,13 @@ jobs:
               res = await run_document_pipeline(clean_pdf, 'clean_01.pdf', db_url=settings.database_url, provider='mock')
               assert res.status.value == 'pending_review', res
               assert res.recommended_action == 'approve', res
+              cp = await get_checkpoint_state(res.document_id, db_url=settings.database_url)
+              assert cp is not None and cp['thread_id'] == res.document_id, cp
               inject_pdf = pathlib.Path('evals/fixtures/inject_01.pdf').read_bytes()
               res2 = await run_document_pipeline(inject_pdf, 'inject_01.pdf', db_url=settings.database_url, provider='mock')
               assert res2.status.value == 'blocked_security', res2
-              print('PostgreSQL 16 + pgvector E2E passed:', res.document_id, res2.document_id)
+              await dispose_engine(settings.database_url)
+              print('PostgreSQL 16 E2E passed:', res.document_id, res2.document_id)
 
           asyncio.run(main())
           "
