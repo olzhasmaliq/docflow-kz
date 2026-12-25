@@ -34,14 +34,34 @@ _KV_ITEM_RE = re.compile(
 _PIPE_ITEM_RE = re.compile(
     r"^\s*\d+\s*\|\s*(.+?)\s*\|\s*([\d.,]+)\s*\|\s*([\d., ]+)\s*\|\s*([\d., ]+)\s*$"
 )
-_SUBTOTAL_RE = re.compile(r"(?i)^(?:итого без ндс|ққс-сыз жиыны|subtotal)\s*:\s*([\d\s.,]+)")
+_SUBTOTAL_RE = re.compile(
+    r"(?i)^(?:итого без ндс|ққс-сыз жиыны|subtotal)(?:\s*:\s*|\s+)([\d\s\u00a0.,]+)"
+)
 _VAT_RE = re.compile(
-    r"(?i)^(?:ндс|ққс|vat)(?:\s*\(\s*([\d.,]+)\s*%\s*\))?\s*:\s*([\d\s.,]+)"
+    r"(?i)^(?:ндс|ққс|vat)(?:\s*\(\s*([\d.,]+)\s*%\s*\))?(?:\s*:\s*|\s+)([\d\s\u00a0.,]+)"
 )
 _GRAND_TOTAL_RE = re.compile(
-    r"(?i)^(?:всего к оплате|барлығы төлеуге|жалпы сомасы|grand total)\s*:\s*([\d\s.,]+)"
+    r"(?i)^(?:всего к оплате|барлығы төлеуге|жалпы сомасы|grand total)"
+    r"(?:\s*:\s*|\s+)([\d\s\u00a0.,]+)"
 )
 _CLAUSE_RE = re.compile(r"(?i)^(?:условие|шарт|clause|примечание|ескерту|note)\s*:\s*(.+)$")
+
+_DESC_HEADER_RE = re.compile(
+    r"(?i)\b(?:наименование|атауы|description|товар\w*|услуг\w*|работ\w*|жұмыс\w*|қызмет\w*|item)\b"
+)
+_QTY_HEADER_RE = re.compile(
+    r"(?i)(?:кол-во|количество|кол\.|саны|\bqty\b|\bquantity\b|\bcount\b)"
+)
+_PRICE_HEADER_RE = re.compile(r"(?i)(?:цена|бағасы|баға|\bunit\s*price\b|\bprice\b|\brate\b)")
+_TOTAL_HEADER_RE = re.compile(
+    r"(?i)(?:сумма|сомасы|сома|стоимость|\btotal\b|\bamount\b|барлығы)"
+)
+_VAT_ONLY_HEADER_RE = re.compile(r"(?i)(?:ндс|ққс|\bvat\b)")
+_PRE_VAT_HINT_RE = re.compile(r"(?i)(?:без\s+ндс|ққс-сыз|excl|without\s+vat|net)")
+_SUMMARY_ROW_RE = re.compile(
+    r"(?i)^(?:итого|всего|барлығы|жиыны|ндс|ққс|subtotal|vat|grand\s+total|total)\b"
+)
+_NUMERIC_CELL_RE = re.compile(r"^[\d\s\u00a0.,]+$")
 
 
 def _to_decimal(raw: str, default: Decimal = Decimal("0")) -> Decimal:
@@ -56,8 +76,36 @@ def _to_decimal(raw: str, default: Decimal = Decimal("0")) -> Decimal:
         return default
 
 
+def _parse_numeric_cell(raw: str) -> Decimal | None:
+    cleaned = raw.strip().replace("\u00a0", " ")
+    if not cleaned or not any(ch.isdigit() for ch in cleaned):
+        return None
+    # Strip trailing currency labels (e.g., "150 000.00 KZT" / "тг")
+    cleaned = re.sub(r"(?i)\s*(?:kzt|тг\.?|тенге|руб\.?|usd|eur)$", "", cleaned).strip()
+    if not _NUMERIC_CELL_RE.match(cleaned):
+        return None
+    compact = cleaned.replace(" ", "")
+    if "," in compact and "." not in compact:
+        compact = compact.replace(",", ".")
+    elif "," in compact and "." in compact:
+        compact = compact.replace(",", "")
+    try:
+        return Decimal(compact)
+    except InvalidOperation:
+        return None
+
+
+def _clean_table(raw_table: list[list[str | None]]) -> list[list[str]]:
+    cleaned_rows: list[list[str]] = []
+    for row in raw_table:
+        cleaned = [re.sub(r"\s+", " ", (cell or "")).strip() for cell in row]
+        if any(cleaned):
+            cleaned_rows.append(cleaned)
+    return cleaned_rows
+
+
 def extract_pdf_bytes(data: bytes, filename: str = "document.pdf") -> ExtractedDocument:
-    """Extract per-page lines and full text from raw PDF bytes."""
+    """Extract per-page lines, tables, and full text from raw PDF bytes."""
     sha256 = hashlib.sha256(data).hexdigest()
     pages: list[ExtractedPage] = []
 
@@ -65,7 +113,9 @@ def extract_pdf_bytes(data: bytes, filename: str = "document.pdf") -> ExtractedD
         for page_idx, page in enumerate(pdf.pages, start=1):
             raw_text = page.extract_text() or ""
             lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
-            pages.append(ExtractedPage(page=page_idx, lines=lines))
+            raw_tables = page.extract_tables() or []
+            tables = [cleaned for tbl in raw_tables if (cleaned := _clean_table(tbl))]
+            pages.append(ExtractedPage(page=page_idx, lines=lines, tables=tables))
 
     full_text = "\n".join(line for page in pages for line in page.lines)
     return ExtractedDocument(
@@ -111,6 +161,111 @@ def _detect_doc_type(upper_text: str) -> str:
     ):
         return "INVOICE"
     return "CONTRACT"
+
+
+def _detect_table_columns(row: list[str]) -> dict[str, int] | None:
+    """Detect RU/KZ/EN invoice/AVR column indices from a table header row."""
+    desc_idx: int | None = None
+    qty_idx: int | None = None
+    price_idx: int | None = None
+    total_candidates: list[tuple[int, int]] = []  # (priority, col_idx)
+
+    for idx, cell in enumerate(row):
+        header = cell.strip()
+        if not header:
+            continue
+        if desc_idx is None and _DESC_HEADER_RE.search(header):
+            desc_idx = idx
+            continue
+        if qty_idx is None and _QTY_HEADER_RE.search(header):
+            qty_idx = idx
+            continue
+        if price_idx is None and _PRICE_HEADER_RE.search(header):
+            price_idx = idx
+            continue
+        if _TOTAL_HEADER_RE.search(header):
+            if _PRE_VAT_HINT_RE.search(header):
+                total_candidates.append((0, idx))
+            elif not _VAT_ONLY_HEADER_RE.search(header):
+                total_candidates.append((1, idx))
+            else:
+                total_candidates.append((2, idx))
+
+    if desc_idx is None or price_idx is None or not total_candidates:
+        return None
+
+    total_candidates.sort(key=lambda pair: (pair[0], pair[1]))
+    cols: dict[str, int] = {
+        "description": desc_idx,
+        "unit_price": price_idx,
+        "line_total": total_candidates[0][1],
+    }
+    if qty_idx is not None:
+        cols["quantity"] = qty_idx
+    return cols
+
+
+def _is_column_number_row(row: list[str]) -> bool:
+    non_empty = [cell.strip() for cell in row if cell.strip()]
+    return bool(non_empty) and all(cell.isdigit() and int(cell) <= 20 for cell in non_empty)
+
+
+def _extract_items_from_tables(doc: ExtractedDocument) -> list[LineItem]:
+    """Fallback parser for real 1C / ИС ЭСФ / АВР (Форма Р-1) grid-table PDFs."""
+    items: list[LineItem] = []
+
+    for page in doc.pages:
+        for table in page.tables:
+            header_idx: int | None = None
+            col_map: dict[str, int] | None = None
+
+            for idx, row in enumerate(table[:3]):
+                detected = _detect_table_columns(row)
+                if detected is not None:
+                    header_idx = idx
+                    col_map = detected
+                    break
+
+            if header_idx is None or col_map is None:
+                continue
+
+            desc_col = col_map["description"]
+            qty_col = col_map.get("quantity")
+            price_col = col_map["unit_price"]
+            total_col = col_map["line_total"]
+            max_needed = max(c for c in (desc_col, qty_col, price_col, total_col) if c is not None)
+
+            for row in table[header_idx + 1 :]:
+                if _is_column_number_row(row):
+                    continue
+                first_text = next((cell for cell in row if cell), "")
+                if _SUMMARY_ROW_RE.match(first_text):
+                    continue
+                if len(row) <= max_needed:
+                    continue
+
+                description = row[desc_col].strip()
+                if not description or _SUMMARY_ROW_RE.match(description) or description.isdigit():
+                    continue
+
+                unit_price = _parse_numeric_cell(row[price_col])
+                line_total = _parse_numeric_cell(row[total_col])
+                quantity = (
+                    _parse_numeric_cell(row[qty_col]) if qty_col is not None else Decimal("1")
+                )
+                if unit_price is None or line_total is None or quantity is None:
+                    continue
+
+                items.append(
+                    LineItem(
+                        description=description,
+                        quantity=quantity,
+                        unit_price=unit_price,
+                        line_total=line_total,
+                    )
+                )
+
+    return items
 
 
 def parse_structured_invoice(doc: ExtractedDocument) -> ParsedInvoice:
@@ -185,6 +340,9 @@ def parse_structured_invoice(doc: ExtractedDocument) -> ParsedInvoice:
 
             if m := _CLAUSE_RE.match(line):
                 raw_clauses.append(m.group(1).strip())
+
+    if not line_items:
+        line_items = _extract_items_from_tables(doc)
 
     return ParsedInvoice(
         doc_type=doc_type,

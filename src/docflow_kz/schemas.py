@@ -65,6 +65,7 @@ class InjectionScanResult(BaseModel):
 class ExtractedPage(BaseModel):
     page: int
     lines: list[str]
+    tables: list[list[list[str]]] = Field(default_factory=list)
 
 
 class ExtractedDocument(BaseModel):
