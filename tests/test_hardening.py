@@ -609,3 +609,33 @@ async def test_heldout_reportlab_suite_and_benign_fp_metrics():
     assert total >= 40
     assert fp_count == 0
     assert fp_rate == 0.0
+
+
+@pytest.mark.asyncio
+async def test_startup_matches_documented_env_defaults(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'env_defaults.db'}"
+
+    # Documented .env.example defaults: empty token + DOCFLOW_DEV_MODE=0 -> refuses to start
+    monkeypatch.setattr(settings, "api_auth_token", "")
+    monkeypatch.setattr(settings, "api_reviewer_tokens", "")
+    monkeypatch.setattr(settings, "docflow_dev_mode", False)
+    app_default = create_app(db_url=db_url, provider="mock")
+    with pytest.raises(RuntimeError, match="DOCFLOW_DEV_MODE=1"):
+        async with app_default.router.lifespan_context(app_default):
+            pass
+
+    # Local docker-compose default: DOCFLOW_DEV_MODE=1 -> boots cleanly
+    monkeypatch.setattr(settings, "docflow_dev_mode", True)
+    app_dev = create_app(db_url=db_url, provider="mock")
+    async with app_dev.router.lifespan_context(app_dev):
+        assert db_models.is_db_seeded(db_url)
+
+    # Production config: API_AUTH_TOKEN set + DOCFLOW_DEV_MODE=0 -> boots cleanly
+    monkeypatch.setattr(settings, "docflow_dev_mode", False)
+    monkeypatch.setattr(settings, "api_auth_token", "prod-secret-token")
+    app_prod = create_app(db_url=db_url, provider="mock")
+    async with app_prod.router.lifespan_context(app_prod):
+        assert db_models.is_db_seeded(db_url)

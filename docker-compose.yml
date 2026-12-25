@@ -19,7 +19,10 @@ services:
       - .env.example
     environment:
       DATABASE_URL: postgresql+asyncpg://docflow:docflow@db:5432/docflow
-      # Local Docker demo only; set API_AUTH_TOKEN and DOCFLOW_DEV_MODE=0 in production.
+      # Local Docker demo only: defaults DOCFLOW_DEV_MODE=1 so `docker compose up` boots cleanly.
+      # In production, set API_AUTH_TOKEN (or API_REVIEWER_TOKENS) and set DOCFLOW_DEV_MODE=0.
+      API_AUTH_TOKEN: ${API_AUTH_TOKEN:-}
+      API_REVIEWER_TOKENS: ${API_REVIEWER_TOKENS:-}
       DOCFLOW_DEV_MODE: ${DOCFLOW_DEV_MODE:-1}
     ports:
       - "8000:8000"

@@ -7,7 +7,7 @@ on:
 
 jobs:
   lint-test-eval:
-    name: Lint, Unit Tests & 30-Doc Eval Gate (SQLite)
+    name: Lint, Unit Tests & Split Eval Gate (SQLite)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -20,7 +20,7 @@ jobs:
         run: uv run ruff check src tests evals
       - name: Run unit & integration tests
         run: uv run pytest -v
-      - name: Run 30-document offline eval gate
+      - name: Run synthetic + held-out + benign FP eval gate
         run: uv run python evals/run_eval.py --provider mock --ci-gate
 
   postgres-integration:
@@ -69,6 +69,10 @@ jobs:
               inject_pdf = pathlib.Path('evals/fixtures/inject_01.pdf').read_bytes()
               res2 = await run_document_pipeline(inject_pdf, 'inject_01.pdf', db_url=settings.database_url, provider='mock')
               assert res2.status.value == 'blocked_security', res2
+              from docflow_kz.api.main import create_app
+              auth_app = create_app(db_url=settings.database_url, provider='mock', api_auth_token='ci-token')
+              async with auth_app.router.lifespan_context(auth_app):
+                  pass
               await dispose_engine(settings.database_url)
               print('PostgreSQL 16 E2E passed:', res.document_id, res2.document_id)
 
