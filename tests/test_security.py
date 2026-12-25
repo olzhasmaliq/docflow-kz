@@ -7,14 +7,34 @@ from docflow_kz.security.pii import is_valid_kz_iin, redact_pii
 
 
 class TestKzIinValidation:
-    def test_valid_kz_iin_checksum(self) -> None:
-        # 9*1+5*2+0*3+5*4+1*5+5*6+3*7+0*8+0*9+1*10+2*11 = 127; 127 % 11 == 6
-        assert is_valid_kz_iin("950515300126") is True
+    @pytest.mark.parametrize(
+        "valid_iin",
+        [
+            "950515300126",  # 1995-05-15, century 3 (days 10-31)
+            "900105300128",  # 1990-01-05, century 3 (days 01-09, digits[4] == '0')
+            "050809600115",  # 2005-08-09, century 6 (days 01-09, 21st century)
+            "881231400106",  # 1988-12-31, century 4 (day 31)
+        ],
+    )
+    def test_valid_kz_iin_checksum(self, valid_iin: str) -> None:
+        assert is_valid_kz_iin(valid_iin) is True
 
     def test_invalid_kz_iin_checksum(self) -> None:
         assert is_valid_kz_iin("950515300124") is False
 
-    @pytest.mark.parametrize("bad_value", ["", "12345", "95051530012A", "9505153001260"])
+    @pytest.mark.parametrize(
+        "bad_value",
+        [
+            "",
+            "12345",
+            "95051530012A",
+            "9505153001260",
+            "950515700121",  # valid mod-11, invalid century digit 7 at index 6
+            "950230300127",  # valid mod-11, impossible calendar date Feb 30
+            "240140300120",  # valid mod-11 corporate BIN (digits[4]='4', digits[5]='0')
+            "240551400100",  # valid mod-11 non-resident BIN (digits[4]='5', digits[5]='1')
+        ],
+    )
     def test_invalid_kz_iin_format(self, bad_value: str) -> None:
         assert is_valid_kz_iin(bad_value) is False
 
@@ -47,6 +67,41 @@ class TestRedactPii:
         assert "950515300126" not in result.redacted_text
         assert "[IIN_REDACTED_1]" in result.redacted_text
         assert result.masked_count == 1
+
+    def test_masks_standalone_iin_born_days_01_to_09_and_10_to_31(self) -> None:
+        text = (
+            "Подписанты: 900105300128 (день 05), 050809600115 (день 09), "
+            "и 881231400106 (день 31)."
+        )
+        result = redact_pii(text)
+
+        assert "900105300128" not in result.redacted_text
+        assert "050809600115" not in result.redacted_text
+        assert "881231400106" not in result.redacted_text
+        assert result.masked_count == 3
+
+    def test_masks_labeled_zhsn_and_iin(self) -> None:
+        text = "ЖСН: 900105300120\nИИН 950515300124\nIIN: 881231400106"
+        result = redact_pii(text)
+
+        assert "900105300120" not in result.redacted_text
+        assert "950515300124" not in result.redacted_text
+        assert "881231400106" not in result.redacted_text
+        assert result.masked_count == 3
+
+    def test_preserves_corporate_bins_with_valid_mod11_checksums(self) -> None:
+        text = (
+            "Контрагент 240140300120 и филиал 240551400100.\n"
+            "БИН: 240140000100\n"
+            "БСН: 240140300120\n"
+            "BIN: 240551400100"
+        )
+        result = redact_pii(text)
+
+        assert "240140300120" in result.redacted_text
+        assert "240551400100" in result.redacted_text
+        assert "240140000100" in result.redacted_text
+        assert result.masked_count == 0
 
     def test_ignores_non_luhn_16_digit_number(self) -> None:
         text = "Внутренний номер договора: 1234 5678 9012 3456"

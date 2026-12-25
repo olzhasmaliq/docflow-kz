@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from datetime import date
 
 from docflow_kz.schemas import PIIMatch, PIIRedactionResult
 
@@ -12,12 +13,42 @@ _BIN_PREFIX_RE = re.compile(r"(?i)(?:БИН|БСН|BIN)\s*[:№#]?\s*$")
 
 _IIN_WEIGHTS_PRIMARY = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
 _IIN_WEIGHTS_FALLBACK = (3, 4, 5, 6, 7, 8, 9, 10, 11, 1, 2)
+_CENTURY_BASE = {
+    "1": 1800,
+    "2": 1800,
+    "3": 1900,
+    "4": 1900,
+    "5": 2000,
+    "6": 2000,
+}
+
+
+def _looks_like_kz_bin(digits: str) -> bool:
+    """Return True if a 12-digit string matches KZ corporate BIN structure (digits[4] in 4..6)."""
+    return len(digits) == 12 and digits.isdigit() and digits[4] in "456" and digits[5] in "0123"
+
+
+def _has_valid_iin_birth_date_and_century(digits: str) -> bool:
+    """Validate YYMMDD calendar birth date and century/gender digit (index 6 in 1..6)."""
+    century_base = _CENTURY_BASE.get(digits[6])
+    if century_base is None:
+        return False
+    year = century_base + int(digits[0:2])
+    month = int(digits[2:4])
+    day = int(digits[4:6])
+    try:
+        date(year, month, day)
+    except ValueError:
+        return False
+    return True
 
 
 def is_valid_kz_iin(value: str) -> bool:
-    """Validate 12-digit Kazakhstan IIN format and mod-11 checksum."""
+    """Validate 12-digit Kazakhstan IIN birth date, century/gender digit, and mod-11 checksum."""
     digits = value.strip()
     if len(digits) != 12 or not digits.isdigit():
+        return False
+    if _looks_like_kz_bin(digits) or not _has_valid_iin_birth_date_and_century(digits):
         return False
 
     nums = [int(ch) for ch in digits]
@@ -85,9 +116,9 @@ def redact_pii(text: str) -> PIIRedactionResult:
         nonlocal iin_count
         digits = match.group(1)
         prefix = match.string[max(0, match.start() - 24) : match.start()]
-        if _BIN_PREFIX_RE.search(prefix):
+        if _BIN_PREFIX_RE.search(prefix) or _looks_like_kz_bin(digits):
             return digits
-        if digits[4] not in "123456" or not is_valid_kz_iin(digits):
+        if not is_valid_kz_iin(digits):
             return digits
         iin_count += 1
         placeholder = f"[IIN_REDACTED_{iin_count}]"
