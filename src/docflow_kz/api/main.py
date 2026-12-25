@@ -10,6 +10,7 @@ from sqlalchemy import desc, select
 from sqlalchemy.exc import IntegrityError
 
 from docflow_kz.agent.graph import get_checkpoint_state, run_document_pipeline
+from docflow_kz.agent.reconcile import run_reconciliation_pipeline
 from docflow_kz.api.ui import REVIEWER_UI_HTML
 from docflow_kz.config import settings
 from docflow_kz.db.models import (
@@ -25,6 +26,7 @@ from docflow_kz.schemas import (
     DocumentAuditRecord,
     DocumentStatus,
     Finding,
+    ReconciliationReport,
     Severity,
 )
 from docflow_kz.security.auth import authenticate_headers, resolve_auth_config
@@ -191,6 +193,33 @@ def create_app(
             await session.commit()
 
         return record
+
+    @application.post(
+        "/documents/reconcile",
+        response_model=ReconciliationReport,
+        dependencies=[Depends(_require_auth)],
+    )
+    async def reconcile_documents(
+        contract: UploadFile = File(...),  # noqa: B008
+        invoice: UploadFile = File(...),  # noqa: B008
+    ) -> ReconciliationReport:
+        limit = max_upload_bytes if max_upload_bytes is not None else settings.max_upload_bytes
+        contract_bytes = await _read_upload_with_limit(contract, limit)
+        invoice_bytes = await _read_upload_with_limit(invoice, limit)
+        if not contract_bytes or not invoice_bytes:
+            raise HTTPException(
+                status_code=400,
+                detail="Both contract and invoice PDF files must be non-empty.",
+            )
+
+        return await run_reconciliation_pipeline(
+            contract_bytes=contract_bytes,
+            contract_filename=contract.filename or "contract.pdf",
+            invoice_bytes=invoice_bytes,
+            invoice_filename=invoice.filename or "invoice.pdf",
+            db_url=active_db_url,
+            provider=active_provider,
+        )
 
     @application.get(
         "/documents",

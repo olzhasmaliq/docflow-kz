@@ -32,6 +32,22 @@
       background: #2c0d10; color: var(--bright); border: 1px solid #6b141a; font-size: 12px;
     }
     .auth-notice.visible { display: block; }
+    .tabs { display: flex; gap: 8px; margin-bottom: 16px; }
+    .tab-btn {
+      background: var(--card); color: var(--muted); border: 1px solid var(--border);
+      border-radius: 8px; padding: 8px 14px; font-family: inherit; font-size: 12px;
+      font-weight: 700; cursor: pointer;
+    }
+    .tab-btn.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+    .hidden { display: none; }
+    .cite-grid {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 8px;
+    }
+    @media (max-width: 720px) { .cite-grid { grid-template-columns: 1fr; } }
+    .cite-box {
+      padding: 8px 10px; background: var(--card); border: 1px solid var(--border);
+      border-radius: 6px; font-size: 11.5px;
+    }
     .title { font-size: 18px; font-weight: 700; display: flex; align-items: center; gap: 10px; }
     .dot { width: 12px; height: 12px; border-radius: 3px; background: var(--bright); }
     .sub { font-size: 12px; color: var(--muted); }
@@ -98,7 +114,12 @@
   </div>
   <div id="authNotice" class="auth-notice" role="alert"></div>
 
-  <div class="grid">
+  <div class="tabs" role="tablist">
+    <button type="button" class="tab-btn active" id="tabSingleBtn">Single Document Audit</button>
+    <button type="button" class="tab-btn" id="tabReconcileBtn">Reconcile Contract ↔ AVR</button>
+  </div>
+
+  <div class="grid" id="singleView">
     <div class="card">
       <div class="cmd">$ POST /documents/ingest</div>
       <label class="drop" id="dropZone">
@@ -121,6 +142,30 @@
       <div class="cmd">$ inspect --audit-record</div>
       <div class="sub">Upload a synthetic PDF or select a recent audit record to inspect findings,
       exact page/line citations, tool traces, and human-in-the-loop approval controls.</div>
+    </div>
+  </div>
+
+  <div class="grid hidden" id="reconcileView">
+    <div class="card">
+      <div class="cmd">$ POST /documents/reconcile</div>
+      <div class="sub" style="margin-bottom:10px">Upload a Contract PDF and a corresponding AVR / Invoice PDF for cross-document reconciliation.</div>
+      <div style="margin-bottom:12px">
+        <label class="sub" for="contractFileInput" style="display:block;margin-bottom:6px">1. Contract PDF</label>
+        <input type="file" id="contractFileInput" accept=".pdf" />
+      </div>
+      <div style="margin-bottom:12px">
+        <label class="sub" for="invoiceFileInput" style="display:block;margin-bottom:6px">2. AVR / Invoice PDF</label>
+        <input type="file" id="invoiceFileInput" accept=".pdf" />
+      </div>
+      <div class="row">
+        <button type="button" class="btn" id="reconcileBtn" disabled>Reconcile Pair</button>
+        <span class="sub" id="reconcileLabel">Select both PDFs</span>
+      </div>
+    </div>
+
+    <div class="card" id="reconcilePane">
+      <div class="cmd">$ reconcile --dual-citations</div>
+      <div class="sub">Compare Contract terms against AVR / Invoice line items with side-by-side citations, exact KZT financial impact, and confidence/abstention flags.</div>
     </div>
   </div>
 </div>
@@ -384,6 +429,105 @@ async function loadOne(id) {
     renderDetail(await res.json());
   }
 }
+
+const tabSingleBtn = document.getElementById('tabSingleBtn');
+const tabReconcileBtn = document.getElementById('tabReconcileBtn');
+const singleView = document.getElementById('singleView');
+const reconcileView = document.getElementById('reconcileView');
+const contractFileInput = document.getElementById('contractFileInput');
+const invoiceFileInput = document.getElementById('invoiceFileInput');
+const reconcileBtn = document.getElementById('reconcileBtn');
+const reconcileLabel = document.getElementById('reconcileLabel');
+const reconcilePane = document.getElementById('reconcilePane');
+
+function switchTab(mode) {
+  const isSingle = mode === 'single';
+  tabSingleBtn.classList.toggle('active', isSingle);
+  tabReconcileBtn.classList.toggle('active', !isSingle);
+  singleView.classList.toggle('hidden', !isSingle);
+  reconcileView.classList.toggle('hidden', isSingle);
+}
+
+tabSingleBtn.addEventListener('click', () => switchTab('single'));
+tabReconcileBtn.addEventListener('click', () => switchTab('reconcile'));
+
+function updateReconcileReady() {
+  const cFile = contractFileInput.files && contractFileInput.files[0];
+  const iFile = invoiceFileInput.files && invoiceFileInput.files[0];
+  reconcileBtn.disabled = !(cFile && iFile);
+  reconcileLabel.textContent = (cFile && iFile) ? `${cFile.name} ↔ ${iFile.name}` : 'Select both PDFs';
+}
+
+contractFileInput.addEventListener('change', updateReconcileReady);
+invoiceFileInput.addEventListener('change', updateReconcileReady);
+
+function renderReconciliation(rep) {
+  const recBadge = rep.recommended_action === 'approve'
+    ? 'b-ok'
+    : (rep.recommended_action === 'needs_human' ? 'b-warn' : 'b-bad');
+  const discHtml = (rep.discrepancies || []).length
+    ? rep.discrepancies.map(d => `
+      <div class="finding">
+        <div class="row" style="margin-top:0;margin-bottom:6px">
+          <span class="badge ${d.severity === 'critical' ? 'b-bad' : 'b-warn'}">${esc(d.code)}</span>
+          ${d.policy_id ? `<span class="badge">${esc(d.policy_id)}</span>` : ''}
+          ${d.financial_impact_kzt !== null && d.financial_impact_kzt !== undefined ? `<span class="badge b-bad">Impact: ${esc(d.financial_impact_kzt)} KZT</span>` : ''}
+          <span class="badge">conf: ${esc(d.confidence)}</span>
+        </div>
+        <div>${esc(d.explanation)}</div>
+        <div class="cite-grid">
+          <div class="cite-box">
+            <b>Contract Citation</b>
+            <div class="cite">${d.contract_citation ? `p.${esc(d.contract_citation.page)}:L${esc(d.contract_citation.line)} — "${esc(d.contract_citation.quote)}"` : 'No direct citation'}</div>
+          </div>
+          <div class="cite-box">
+            <b>AVR / Invoice Citation</b>
+            <div class="cite">${d.invoice_citation ? `p.${esc(d.invoice_citation.page)}:L${esc(d.invoice_citation.line)} — "${esc(d.invoice_citation.quote)}"` : 'No direct citation'}</div>
+          </div>
+        </div>
+      </div>`).join('')
+    : '<div class="finding"><span class="badge b-ok">MATCHED</span> No discrepancies detected between Contract and AVR/Invoice.</div>';
+
+  reconcilePane.innerHTML = `
+    <div class="cmd">$ reconcile ${esc(rep.contract_filename)} ↔ ${esc(rep.invoice_filename)}</div>
+    <div class="row" style="margin-top:0;margin-bottom:14px">
+      <span class="badge ${recBadge}">rec: ${esc(rep.recommended_action)}</span>
+      <span class="badge">confidence: ${esc(rep.overall_confidence)}</span>
+      ${rep.abstained ? '<span class="badge b-warn">ABSTAINED · NEEDS HUMAN</span>' : ''}
+      <span class="badge">pii masked: ${esc(rep.pii_masked_count)}</span>
+      <span class="badge">${esc(rep.provider)} · ${esc(rep.latency_ms)}ms</span>
+    </div>
+    ${rep.abstention_reason ? `<div class="finding"><span class="badge b-warn">ABSTENTION</span><div style="margin-top:6px">${esc(rep.abstention_reason)}</div></div>` : ''}
+    <div class="cmd">Cross-Document Discrepancies & Dual Citations</div>
+    ${discHtml}
+  `;
+}
+
+reconcileBtn.addEventListener('click', async () => {
+  const cFile = contractFileInput.files && contractFileInput.files[0];
+  const iFile = invoiceFileInput.files && invoiceFileInput.files[0];
+  if (!cFile || !iFile) return;
+  reconcileBtn.disabled = true;
+  reconcileBtn.textContent = 'Reconciling...';
+  const fd = new FormData();
+  fd.append('contract', cFile);
+  fd.append('invoice', iFile);
+  const res = await fetch('/documents/reconcile', {
+    method: 'POST',
+    headers: authHeaders(),
+    body: fd
+  });
+  const data = await res.json().catch(() => ({}));
+  reconcileBtn.textContent = 'Reconcile Pair';
+  reconcileBtn.disabled = false;
+  if (res.status === 401 || res.status === 403) {
+    showAuthPrompt(res.status, data.detail || '');
+    return;
+  }
+  if (!res.ok) { alert(data.detail || 'Reconciliation failed'); return; }
+  clearAuthPrompt();
+  renderReconciliation(data);
+});
 loadRecent();
 </script>
 </body>

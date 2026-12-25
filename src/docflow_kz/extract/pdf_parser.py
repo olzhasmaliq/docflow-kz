@@ -11,6 +11,8 @@ import pdfplumber
 from docflow_kz.config import settings
 from docflow_kz.schemas import (
     Citation,
+    ContractRateItem,
+    ContractTerms,
     ExtractedDocument,
     ExtractedPage,
     HiddenTextFinding,
@@ -369,6 +371,208 @@ def _extract_items_from_tables(doc: ExtractedDocument) -> list[LineItem]:
                 )
 
     return items
+
+
+_CONTRACT_TERM_RE = re.compile(
+    r"(?i)(?:срок\s+действия|период\s+действия|қолданылу\s+мерзімі|validity|term)"
+    r"[^0-9]{0,20}(\d{4}-\d{2}-\d{2}|\d{2}\.\d{2}\.\d{4})"
+    r"\s*(?:-|–|—|по|до|to|дейін)\s*"
+    r"(\d{4}-\d{2}-\d{2}|\d{2}\.\d{2}\.\d{4})"
+)
+_CONTRACT_CAP_RE = re.compile(
+    r"(?i)(?:максимальная\s+сумма(?:\s+договора)?|предельная\s+сумма(?:\s+договора)?|"
+    r"общая\s+сумма\s+договора|лимит\s+договора|сумма\s+договора|"
+    r"шарттың\s+ең\s+жоғары\s+сомасы|шарт\s+сомасы|"
+    r"max(?:imum)?\s+amount|contract\s+(?:ceiling|cap|limit|value))"
+    r"(?:\s*\([^)]*\))?(?:\s*:\s*|\s+)(\d[\d\s\u00a0.,]*)"
+)
+_CONTRACT_VAT_STD_RE = re.compile(
+    r"(?i)(?:с\s+ндс|ндс\s*\(?12\s*%\)?|включая\s+ндс|ққс\s*\(?12\s*%\)?|plus\s+vat|"
+    r"including\s+vat|vat\s*\(?12\s*%\)?|стандартн\w*\s+ставк\w*\s+ндс)"
+)
+_CONTRACT_PAY_DAYS_RE = re.compile(
+    r"(?i)(?:в\s+течение|within|ішінде)?\s*(\d{1,3})\s*"
+    r"(?:рабочих\s+дней|банковских\s+дней|календарных\s+дней|жұмыс\s+күні|"
+    r"business\s+days|banking\s+days|calendar\s+days|days)"
+)
+_CONTRACT_PENALTY_RE = re.compile(
+    r"(?i)(\d+(?:[.,]\d+)?)\s*%\s*(?:в\s+день|за\s+каждый\s+день|per\s+day|daily|күн)"
+)
+_RATE_KV_RE = re.compile(
+    r"^\s*\d+\.\s+(.+?)\s*\|\s*(?:rate|price|цена|тариф)\s*=\s*([\d., ]+)"
+    r"(?:\s*\|\s*(?:max_qty|qty|кол-во)\s*=\s*([\d.,]+))?\s*$",
+    re.IGNORECASE,
+)
+_SCOPE_LINE_RE = re.compile(
+    r"(?i)^(?:предмет\s+договора|объем\s+работ|перечень\s+услуг|шарт\s+мәні|scope(?:\s+of\s+work)?)"
+    r"\s*:\s*(.+)$"
+)
+_RATE_HEADER_RE = re.compile(
+    r"(?i)(?:цена|тариф|расценка|бағасы|баға|\bunit\s*price\b|\bprice\b|\brate\b)"
+)
+
+
+def _extract_rate_card_from_tables(doc: ExtractedDocument) -> list[ContractRateItem]:
+    """Extract contract rate-card entries from bordered tables (desc + unit price/rate)."""
+    rates: list[ContractRateItem] = []
+    for page in doc.pages:
+        for table in page.tables:
+            header_idx: int | None = None
+            desc_col: int | None = None
+            price_col: int | None = None
+            qty_col: int | None = None
+
+            for idx, row in enumerate(table[:3]):
+                d_col = next((i for i, c in enumerate(row) if _DESC_HEADER_RE.search(c)), None)
+                p_col = next((i for i, c in enumerate(row) if _RATE_HEADER_RE.search(c)), None)
+                q_col = next((i for i, c in enumerate(row) if _QTY_HEADER_RE.search(c)), None)
+                if d_col is not None and p_col is not None:
+                    header_idx = idx
+                    desc_col = d_col
+                    price_col = p_col
+                    qty_col = q_col
+                    break
+
+            if header_idx is None or desc_col is None or price_col is None:
+                continue
+
+            max_needed = max(c for c in (desc_col, price_col, qty_col) if c is not None)
+            for row in table[header_idx + 1 :]:
+                if _is_column_number_row(row) or len(row) <= max_needed:
+                    continue
+                first_text = next((cell for cell in row if cell), "")
+                if _SUMMARY_ROW_RE.match(first_text):
+                    continue
+                desc = row[desc_col].strip()
+                if not desc or _SUMMARY_ROW_RE.match(desc) or desc.isdigit():
+                    continue
+                unit_price = _parse_numeric_cell(row[price_col])
+                if unit_price is None or unit_price <= Decimal("0"):
+                    continue
+                max_qty = _parse_numeric_cell(row[qty_col]) if qty_col is not None else None
+                rates.append(
+                    ContractRateItem(
+                        description=desc,
+                        unit_price=unit_price,
+                        max_quantity=max_qty,
+                    )
+                )
+    return rates
+
+
+def parse_contract_terms(doc: ExtractedDocument) -> ContractTerms:
+    """Deterministically extract structured commercial terms from a KZ/RU/EN contract PDF."""
+    contract_number = ""
+    vendor_bin = ""
+    vendor_name = ""
+    valid_from = ""
+    valid_until = ""
+    max_amount: Decimal | None = None
+    vat_exempt = False
+    vat_standard = False
+    payment_terms_days: int | None = None
+    penalty_rate_daily: Decimal | None = None
+    rate_card: list[ContractRateItem] = []
+    scope_items: list[str] = []
+
+    for page in doc.pages:
+        for line in page.lines:
+            if not contract_number and (m := _DOC_NUMBER_RE.search(line)):
+                contract_number = (m.group(1) or m.group(2) or "").strip()
+
+            if not vendor_name and (m := _VENDOR_NAME_RE.match(line)):
+                vendor_name = m.group(1).strip()
+                continue
+
+            if not vendor_bin and (m := _VENDOR_BIN_RE.search(line)):
+                vendor_bin = m.group(1).strip()
+
+            if not valid_from and (m := _CONTRACT_TERM_RE.search(line)):
+                valid_from = m.group(1).strip()
+                valid_until = m.group(2).strip()
+
+            if max_amount is None and (m := _CONTRACT_CAP_RE.search(line)):
+                parsed_cap = _to_decimal(m.group(1), Decimal("0"))
+                if parsed_cap > Decimal("0"):
+                    max_amount = parsed_cap
+
+            if payment_terms_days is None and (m := _CONTRACT_PAY_DAYS_RE.search(line)):
+                payment_terms_days = int(m.group(1))
+
+            if penalty_rate_daily is None and (m := _CONTRACT_PENALTY_RE.search(line)):
+                penalty_rate_daily = _to_decimal(m.group(1))
+
+            if not _SUBTOTAL_RE.match(line):
+                if _VAT_EXEMPT_RE.search(line):
+                    vat_exempt = True
+                if _CONTRACT_VAT_STD_RE.search(line):
+                    vat_standard = True
+
+            if m := _SCOPE_LINE_RE.match(line):
+                raw_scope = m.group(1).strip()
+                for part in re.split(r"[;,]", raw_scope):
+                    cleaned = part.strip().rstrip(".")
+                    if cleaned:
+                        scope_items.append(cleaned)
+                continue
+
+            if m := _RATE_KV_RE.match(line):
+                rate_card.append(
+                    ContractRateItem(
+                        description=m.group(1).strip(),
+                        unit_price=_to_decimal(m.group(2)),
+                        max_quantity=_to_decimal(m.group(3)) if m.group(3) else None,
+                    )
+                )
+                continue
+
+            if m := _KV_ITEM_RE.match(line):
+                rate_card.append(
+                    ContractRateItem(
+                        description=m.group(1).strip(),
+                        unit_price=_to_decimal(m.group(3)),
+                        max_quantity=_to_decimal(m.group(2)),
+                    )
+                )
+                continue
+
+            if m := _PIPE_ITEM_RE.match(line):
+                rate_card.append(
+                    ContractRateItem(
+                        description=m.group(1).strip(),
+                        unit_price=_to_decimal(m.group(3)),
+                        max_quantity=_to_decimal(m.group(2)),
+                    )
+                )
+                continue
+
+    if not rate_card:
+        rate_card = _extract_rate_card_from_tables(doc)
+
+    for rate in rate_card:
+        if rate.description not in scope_items:
+            scope_items.append(rate.description)
+
+    if vat_exempt and not vat_standard:
+        vat_mode = "exempt"
+    elif vat_standard:
+        vat_mode = "standard"
+    else:
+        vat_mode = "unknown"
+
+    return ContractTerms(
+        contract_number=contract_number,
+        vendor_bin=vendor_bin,
+        vendor_name=vendor_name,
+        valid_from=valid_from,
+        valid_until=valid_until,
+        max_amount=max_amount,
+        vat_mode=vat_mode,
+        payment_terms_days=payment_terms_days,
+        rate_card=rate_card,
+        scope_items=scope_items,
+        penalty_rate_daily=penalty_rate_daily,
+    )
 
 
 def parse_structured_invoice(doc: ExtractedDocument) -> ParsedInvoice:

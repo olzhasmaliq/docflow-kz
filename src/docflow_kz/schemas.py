@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from decimal import Decimal
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -158,3 +158,57 @@ class DecisionEventRecord(BaseModel):
     note: str = ""
     previous_status: str
     timestamp: datetime
+
+
+class ContractRateItem(BaseModel):
+    description: str
+    unit_price: Decimal
+    max_quantity: Decimal | None = None
+
+
+class ContractTerms(BaseModel):
+    contract_number: str = ""
+    vendor_bin: str = ""
+    vendor_name: str = ""
+    valid_from: str = ""
+    valid_until: str = ""
+    max_amount: Decimal | None = None
+    vat_mode: Literal["standard", "exempt", "unknown"] = "unknown"
+    payment_terms_days: int | None = None
+    rate_card: list[ContractRateItem] = Field(default_factory=list)
+    scope_items: list[str] = Field(default_factory=list)
+    penalty_rate_daily: Decimal | None = None
+
+
+class ReconciliationDiscrepancy(BaseModel):
+    code: str
+    severity: Severity
+    explanation: str
+    financial_impact_kzt: Decimal | None = None
+    confidence: float = Field(ge=0.0, le=1.0)
+    contract_citation: Citation | None = None
+    invoice_citation: Citation | None = None
+    policy_id: str | None = None
+
+
+class ReconciliationReport(BaseModel):
+    reconciliation_id: str
+    contract_filename: str
+    invoice_filename: str
+    contract_sha256: str
+    invoice_sha256: str
+    status: DocumentStatus
+    recommended_action: Literal["approve", "reject", "needs_human", "block"]
+    overall_confidence: float = Field(ge=0.0, le=1.0)
+    abstained: bool = False
+    abstention_reason: str | None = None
+    contract_terms: ContractTerms | None = None
+    parsed_invoice: ParsedInvoice | None = None
+    discrepancies: list[ReconciliationDiscrepancy] = Field(default_factory=list)
+    pii_masked_count: int = 0
+    injection_detected: bool = False
+    provider: str = "mock"
+    model: str = "deterministic-reconcile-v1"
+    latency_ms: float = 0.0
+    estimated_cost_usd: float = 0.0
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
