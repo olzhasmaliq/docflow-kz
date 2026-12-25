@@ -123,6 +123,43 @@ class TestRedactPii:
         assert "1234 5678 9012 3456" in result.redacted_text
         assert result.masked_count == 0
 
+    def test_masks_spaced_and_dashed_kz_ibans(self) -> None:
+        text = (
+            "Реквизиты счета: KZ86 125K ZT50 0410 0100\n"
+            "Резервный счет: KZ86-125K-ZT50-0410-0100\n"
+            "Компактный: KZ86125KZT5004100100"
+        )
+        result = redact_pii(text)
+
+        assert "KZ86 125K ZT50 0410 0100" not in result.redacted_text
+        assert "KZ86-125K-ZT50-0410-0100" not in result.redacted_text
+        assert "KZ86125KZT5004100100" not in result.redacted_text
+        assert [m.entity_type for m in result.matches] == ["IBAN", "IBAN", "IBAN"]
+        assert result.masked_count == 3
+
+    def test_masks_13_to_19_digit_luhn_cards_including_amex(self) -> None:
+        text = (
+            "13-digit Visa: 4000000000006\n"
+            "15-digit Amex: 3782 822463 10005\n"
+            "16-digit dashed: 4242-4242-4242-4242\n"
+            "19-digit card: 4000 0000 0000 0000 006\n"
+            "Non-Luhn 15-digit ref: 3782 822463 10006\n"
+        )
+        result = redact_pii(text)
+
+        assert "4000000000006" not in result.redacted_text
+        assert "3782 822463 10005" not in result.redacted_text
+        assert "4242-4242-4242-4242" not in result.redacted_text
+        assert "4000 0000 0000 0000 006" not in result.redacted_text
+        assert "3782 822463 10006" in result.redacted_text
+        assert [m.entity_type for m in result.matches] == [
+            "CARD_PAN",
+            "CARD_PAN",
+            "CARD_PAN",
+            "CARD_PAN",
+        ]
+        assert result.masked_count == 4
+
 
 class TestPromptInjectionScanner:
     @pytest.mark.parametrize(

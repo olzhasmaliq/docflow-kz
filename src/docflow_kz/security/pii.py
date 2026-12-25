@@ -5,8 +5,8 @@ from datetime import date
 
 from docflow_kz.schemas import PIIMatch, PIIRedactionResult
 
-_IBAN_RE = re.compile(r"\bKZ[0-9A-Z]{18}\b")
-_CARD_RE = re.compile(r"(?<!\d)(?:\d[ -]?){15}\d(?!\d)")
+_IBAN_RE = re.compile(r"(?<![0-9A-Za-z])KZ(?:[ -]?[0-9A-Z]){18}(?![0-9A-Za-z])")
+_CARD_RE = re.compile(r"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)")
 _LABELED_IIN_RE = re.compile(r"(?i)((?:ИИН|ЖСН|IIN)\s*[:№#]?\s*)(\d{12})(?!\d)")
 _STANDALONE_12_RE = re.compile(r"(?<!\d)(\d{12})(?!\d)")
 _BIN_PREFIX_RE = re.compile(r"(?i)(?:БИН|БСН|BIN)\s*[:№#]?\s*$")
@@ -61,7 +61,7 @@ def is_valid_kz_iin(value: str) -> bool:
 
 
 def _is_luhn_valid(digits: str) -> bool:
-    if len(digits) != 16 or not digits.isdigit():
+    if not (13 <= len(digits) <= 19) or not digits.isdigit():
         return False
     total = 0
     for idx, ch in enumerate(reversed(digits)):
@@ -75,14 +75,18 @@ def _is_luhn_valid(digits: str) -> bool:
 
 
 def redact_pii(text: str) -> PIIRedactionResult:
-    """Mask KZ IBANs, Luhn-valid 16-digit card PANs, and KZ IINs without touching BINs."""
+    """Mask KZ IBANs, Luhn-valid 13-19 digit card PANs, and KZ IINs without touching BINs."""
     matches: list[PIIMatch] = []
     iban_count = 0
     card_count = 0
     iin_count = 0
 
-    def _replace_iban(_match: re.Match[str]) -> str:
+    def _replace_iban(match: re.Match[str]) -> str:
         nonlocal iban_count
+        raw = match.group(0)
+        compact = re.sub(r"[ -]", "", raw)
+        if len(compact) != 20 or not compact[2:4].isdigit():
+            return raw
         iban_count += 1
         placeholder = f"[IBAN_REDACTED_{iban_count}]"
         matches.append(PIIMatch(entity_type="IBAN", placeholder=placeholder))
