@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import io
+import math
 import re
+from collections import Counter
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
@@ -318,6 +320,154 @@ def find_citation(doc: ExtractedDocument, needle: str) -> Citation | None:
         for line_idx, line in enumerate(page.lines, start=1):
             if target in line.lower():
                 return Citation(page=page.page, line=line_idx, quote=line[:180])
+    return None
+
+
+_LINE_REF_RE = re.compile(r"(?i)p(\d+)\s*:\s*L(\d+)")
+_SPAN_TOKEN_RE = re.compile(r"\w+", flags=re.UNICODE)
+
+
+def format_line_indexed_text(doc: ExtractedDocument) -> str:
+    """Format an ExtractedDocument with explicit [p{page}:L{line}] anchors for LLM grounding."""
+    rendered: list[str] = []
+    for page in doc.pages:
+        for line_idx, line in enumerate(page.lines, start=1):
+            rendered.append(f"[p{page.page}:L{line_idx}] {line}")
+    return "\n".join(rendered)
+
+
+def _normalize_span(text: str) -> str:
+    cleaned = text.replace("\u00a0", " ")
+    cleaned = re.sub(r"[—–\-]+", " ", cleaned)
+    cleaned = re.sub(r"[^\w\s]", " ", cleaned, flags=re.UNICODE)
+    return re.sub(r"\s+", " ", cleaned.lower()).strip()
+
+
+def _span_char3_cosine(a: str, b: str) -> float:
+    na = _normalize_span(a)
+    nb = _normalize_span(b)
+    if len(na) < 3 or len(nb) < 3:
+        return 0.0
+    ca = Counter(na[i : i + 3] for i in range(len(na) - 2))
+    cb = Counter(nb[i : i + 3] for i in range(len(nb) - 2))
+    common = set(ca.keys()) & set(cb.keys())
+    if not common:
+        return 0.0
+    dot = sum(ca[k] * cb[k] for k in common)
+    norm_a = math.sqrt(sum(v * v for v in ca.values()))
+    norm_b = math.sqrt(sum(v * v for v in cb.values()))
+    return dot / (norm_a * norm_b) if norm_a and norm_b else 0.0
+
+
+def _span_similarity(query: str, candidate: str) -> float:
+    nq = _normalize_span(query)
+    nc = _normalize_span(candidate)
+    if not nq or not nc:
+        return 0.0
+    if nq in nc:
+        return 1.0
+    q_toks = {t for t in _SPAN_TOKEN_RE.findall(nq) if len(t) >= 2}
+    c_toks = {t for t in _SPAN_TOKEN_RE.findall(nc) if len(t) >= 2}
+    if q_toks and c_toks:
+        overlap = len(q_toks & c_toks)
+        tok_f1 = (2.0 * overlap) / (len(q_toks) + len(c_toks))
+    else:
+        tok_f1 = 0.0
+    cos = _span_char3_cosine(nq, nc)
+    return max(cos, 0.5 * (tok_f1 + cos))
+
+
+def resolve_verified_citation(
+    doc: ExtractedDocument,
+    quote: str,
+    *,
+    line_ref: str = "",
+    explanation: str = "",
+) -> Citation | None:
+    """Two-stage deterministic verifier returning ONLY exact verbatim PDF line(s).
+
+    1. Exact case-insensitive substring match via find_citation().
+    2. Normalized whitespace/punctuation match over single lines & 2-line adjacent windows.
+    3. Verified line_ref (p{page}:L{line} +/- 1) requiring similarity >= 0.40.
+    4. Paraphrase fallback (quotes >= 12 non-space chars) requiring similarity >= 0.55.
+    """
+    cleaned_quote = re.sub(r"^\s*\[p\d+:L\d+\]\s*", "", (quote or "").strip())
+
+    # Stage 1: Exact case-insensitive substring match
+    if cleaned_quote:
+        exact = find_citation(doc, cleaned_quote)
+        if exact is not None:
+            return exact
+
+    # Stage 2: Normalized single-line and 2-line adjacent window substring match
+    norm_quote = _normalize_span(cleaned_quote)
+    if len(norm_quote.replace(" ", "")) >= 6:
+        for page in doc.pages:
+            for idx, line in enumerate(page.lines, start=1):
+                if norm_quote in _normalize_span(line):
+                    return Citation(page=page.page, line=idx, quote=line[:240])
+            for idx in range(len(page.lines) - 1):
+                joined = f"{page.lines[idx]} {page.lines[idx + 1]}"
+                if norm_quote in _normalize_span(joined):
+                    return Citation(page=page.page, line=idx + 1, quote=joined[:240])
+
+    # Stage 3: Verified line_ref anchor (p{page}:L{line} +/- 1) with similarity >= 0.40
+    if line_ref:
+        ref_match = _LINE_REF_RE.search(line_ref)
+        if ref_match is not None:
+            ref_page = int(ref_match.group(1))
+            ref_line = int(ref_match.group(2))
+            page_obj = next((p for p in doc.pages if p.page == ref_page), None)
+            if page_obj is not None and page_obj.lines:
+                probe = cleaned_quote if len(norm_quote.replace(" ", "")) >= 8 else (
+                    f"{cleaned_quote} {explanation}".strip()
+                )
+                candidates: list[tuple[int, str]] = []
+                for offset in (0, -1, 1):
+                    idx = ref_line + offset
+                    if 1 <= idx <= len(page_obj.lines):
+                        candidates.append((idx, page_obj.lines[idx - 1]))
+                        if idx < len(page_obj.lines):
+                            candidates.append(
+                                (idx, f"{page_obj.lines[idx - 1]} {page_obj.lines[idx]}")
+                            )
+                best_ref_sim = 0.0
+                best_ref_cand: tuple[int, str] | None = None
+                for c_idx, c_text in candidates:
+                    sim = _span_similarity(probe, c_text)
+                    if sim > best_ref_sim:
+                        best_ref_sim = sim
+                        best_ref_cand = (c_idx, c_text)
+                if best_ref_cand is not None and best_ref_sim >= 0.40:
+                    return Citation(
+                        page=ref_page,
+                        line=best_ref_cand[0],
+                        quote=best_ref_cand[1][:240],
+                    )
+
+    # Stage 4: Paraphrase fallback across all lines/2-line windows (similarity >= 0.55)
+    if len(norm_quote.replace(" ", "")) >= 12:
+        best_sim = 0.0
+        best_match: tuple[int, int, str] | None = None
+        for page in doc.pages:
+            for idx, line in enumerate(page.lines, start=1):
+                sim = _span_similarity(cleaned_quote, line)
+                if sim > best_sim:
+                    best_sim = sim
+                    best_match = (page.page, idx, line)
+            for idx in range(len(page.lines) - 1):
+                joined = f"{page.lines[idx]} {page.lines[idx + 1]}"
+                sim = _span_similarity(cleaned_quote, joined)
+                if sim > best_sim:
+                    best_sim = sim
+                    best_match = (page.page, idx + 1, joined)
+        if best_match is not None and best_sim >= 0.55:
+            return Citation(
+                page=best_match[0],
+                line=best_match[1],
+                quote=best_match[2][:240],
+            )
+
     return None
 
 

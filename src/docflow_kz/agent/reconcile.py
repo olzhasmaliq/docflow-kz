@@ -26,9 +26,11 @@ from docflow_kz.extract.pdf_parser import (
     apply_addendum_to_contract,
     extract_pdf_bytes,
     find_citation,
+    format_line_indexed_text,
     parse_contract_addendum,
     parse_contract_terms,
     parse_structured_invoice,
+    resolve_verified_citation,
 )
 from docflow_kz.mcp_server.server import (
     _char_ngrams,
@@ -64,7 +66,7 @@ from docflow_kz.tax import (
     resolve_turnover_date,
 )
 
-PROMPT_VERSION = "reconcile-prompt-v3"
+PROMPT_VERSION = "reconcile-prompt-v4"
 POLICY_VERSION = "kz-policies-v2.1"
 _VALID_POLICY_IDS: frozenset[str] = frozenset(p["id"] for p in SYNTHETIC_POLICIES)
 
@@ -1293,10 +1295,12 @@ async def run_reconciliation_pipeline(
                     )
                 )
 
-            # 4d. Policy clause retrieval
-            query_parts = [d.code.replace("_", " ") for d in discrepancies] or [
-                "contract rate card amount cap scope vat"
-            ]
+            # 4d. Policy clause retrieval (include invoice clauses for semantic checks)
+            query_parts = [d.code.replace("_", " ") for d in discrepancies]
+            if invoice.raw_clauses:
+                query_parts.extend(invoice.raw_clauses[:3])
+            if not query_parts:
+                query_parts = ["contract rate card amount cap scope subcontracting vat"]
             policy_res = await mcp_client.call_tool(
                 "tool_search_policy_clauses",
                 {"query": " ".join(query_parts), "top_k": 5},
@@ -1305,16 +1309,18 @@ async def run_reconciliation_pipeline(
     finally:
         reset_active_mcp_db_url(db_token)
 
-    # 5. Semantic reconciliation (mock stub or real OpenAI/Ollama on redacted text only)
+    # 5. Semantic reconciliation (mock stub or real OpenAI/Ollama on line-indexed redacted text)
+    contract_indexed = format_line_indexed_text(contract_doc)
     combined_contract_text = (
-        f"{contract_doc.full_text}\n\n--- ADDENDUM ---\n{addendum_doc.full_text}"
+        f"{contract_indexed}\n\n--- ADDENDUM ---\n{format_line_indexed_text(addendum_doc)}"
         if addendum_doc is not None
-        else contract_doc.full_text
+        else contract_indexed
     )
+    invoice_indexed = format_line_indexed_text(invoice_doc)
     try:
         llm_res = await reconcile_redacted_documents(
             contract_redacted_text=combined_contract_text,
-            invoice_redacted_text=invoice_doc.full_text,
+            invoice_redacted_text=invoice_indexed,
             contract_terms=terms,
             parsed_invoice=invoice,
             deterministic_discrepancies=discrepancies,
@@ -1352,6 +1358,7 @@ async def run_reconciliation_pipeline(
         return report
 
     existing_codes = {d.code for d in discrepancies}
+    deterministic_has_critical = any(d.severity == Severity.CRITICAL for d in discrepancies)
     abstention_reasons: list[str] = []
     for sem in llm_res.discrepancies:
         code_clean = sem.code.strip().upper()
@@ -1362,17 +1369,30 @@ async def run_reconciliation_pipeline(
         ):
             continue
 
-        c_cite = (
-            _find_contract_citation(contract_doc, addendum_doc, sem.contract_quote)
-            if sem.contract_quote
-            else None
+        c_cite = resolve_verified_citation(
+            contract_doc,
+            sem.contract_quote,
+            line_ref=sem.contract_line_ref,
+            explanation=sem.explanation,
         )
-        i_cite = find_citation(invoice_doc, sem.invoice_quote) if sem.invoice_quote else None
+        if c_cite is None and addendum_doc is not None:
+            c_cite = resolve_verified_citation(
+                addendum_doc,
+                sem.contract_quote,
+                line_ref=sem.contract_line_ref,
+                explanation=sem.explanation,
+            )
+        i_cite = resolve_verified_citation(
+            invoice_doc,
+            sem.invoice_quote,
+            line_ref=sem.invoice_line_ref,
+            explanation=sem.explanation,
+        )
         pol_clean = (sem.policy_id or "").strip().upper()
         has_valid_policy = pol_clean in _VALID_POLICY_IDS
 
-        # Strict dual-evidence guard: drop ungrounded absence-as-conflict hallucinations.
-        # High-impact claims with partial/missing evidence trigger safe human abstention.
+        # Strict dual-evidence guard: BOTH contract & invoice citations must independently
+        # verify to exact verbatim PDF spans, plus a valid seeded policy_id.
         if c_cite is None or i_cite is None or not has_valid_policy:
             is_high_impact = (
                 sem.severity == "critical"
@@ -1420,13 +1440,16 @@ async def run_reconciliation_pipeline(
         )
         confidence = min(confidence, 0.35)
 
-    if llm_res.abstain:
+    # Do not let an LLM abstention override an already-proven deterministic CRITICAL violation.
+    if llm_res.abstain and not deterministic_has_critical:
         abstention_reasons.append(
             llm_res.abstention_reason or "Model abstained due to ambiguous contract terms."
         )
         confidence = min(confidence, 0.65)
 
-    abstained = bool(abstention_reasons) or confidence < _ABSTENTION_CONFIDENCE_THRESHOLD
+    abstained = bool(abstention_reasons) or (
+        confidence < _ABSTENTION_CONFIDENCE_THRESHOLD and not deterministic_has_critical
+    )
     abstention_reason = (
         "; ".join(abstention_reasons)
         if abstention_reasons

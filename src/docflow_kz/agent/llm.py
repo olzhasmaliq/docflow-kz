@@ -310,6 +310,8 @@ class LLMReconciliationFinding(BaseModel):
     explanation: str
     financial_impact_kzt: Decimal | None = None
     confidence: float = Field(default=0.85, ge=0.0, le=1.0)
+    contract_line_ref: str = ""
+    invoice_line_ref: str = ""
     contract_quote: str = ""
     invoice_quote: str = ""
     policy_id: str | None = None
@@ -339,30 +341,34 @@ class LLMReconciliationReview(BaseModel):
 
 _RECONCILE_SYSTEM_PROMPT = (
     "You are an enterprise cross-document auditor reconciling a Kazakhstan Contract against "
-    "an AVR / Form R-1 / Invoice using ONLY the PII-redacted text, extracted terms, and policy "
-    "snippets. Report ONLY genuine, explicit contradictions that are NOT already listed in "
-    "`deterministic_discrepancies`. "
-    "CRITICAL: An AVR / Form R-1 / Invoice normally omits general contract boilerplate "
-    "(payment deadlines, arbitration, penalty clauses, warranty terms, confidentiality, "
-    "force majeure). Omission of a contract clause on an invoice/AVR is NOT a conflict. "
-    "If the invoice matches the contract terms (unit prices <= rate card, total <= max_amount, "
-    "billed items within scope, matching BIN and VAT regime) and contains no explicit contrary "
-    "statement, you MUST return `discrepancies: []`. "
-    "NEVER output satisfied policies, policy checks, or policy IDs (e.g. POL-021..POL-034) as "
-    "discrepancy items or discrepancy codes. "
-    "Emit a discrepancy ONLY when BOTH documents contain explicit, mutually contradictory "
-    "statements: copy exact verbatim substrings from BOTH documents into `contract_quote` "
-    "(from contract_text) AND `invoice_quote` (from invoice_text), and assign the matching "
-    "valid `policy_id` from `policy_snippets`. "
-    "If contract terms are ambiguous or lack a rate card and ceiling amount, set "
-    "`discrepancies: []`, `abstain: true`, `overall_confidence < 0.70`, and "
-    "`recommended_action: \"needs_human\"`. "
+    "an AVR / Form R-1 / Invoice using ONLY the PII-redacted line-indexed text (`[p1:L1] ...`), "
+    "extracted terms, and policy snippets. "
+    "CRITICAL SCOPE RULE: All numeric, arithmetic, tax, and registry checks (unit prices vs "
+    "rate card, quantities vs max_quantity, subtotal/VAT/grand total vs max_amount, BIN match, "
+    "vendor status, validity dates, cash limit, ESF deadlines, VAT regime/rates) are ALREADY "
+    "computed deterministically and provided in `deterministic_discrepancies`. NEVER re-report, "
+    "paraphrase, or invent arithmetic/cap/VAT/BIN discrepancies! "
+    "Report ONLY non-numeric contractual prohibitions or explicit semantic contradictions "
+    "(e.g., invoice explicitly charging travel/rush/overtime/subcontractor surcharges or fees "
+    "that the contract explicitly prohibits). "
+    "Omission of contract boilerplate (payment deadlines, arbitration, penalties, warranty, "
+    "force majeure) on an AVR/Invoice is NORMAL and NOT a conflict. "
+    "If no explicit non-numeric contradiction exists between BOTH documents, you MUST return "
+    "`discrepancies: []`. NEVER output satisfied policies or policy IDs (POL-XXX) as codes. "
+    "For each genuine contradiction, copy BOTH the exact line anchor (`contract_line_ref`, "
+    "`invoice_line_ref` like \"p1:L8\") AND the verbatim text (`contract_quote`, `invoice_quote`, "
+    "without the `[p1:L8]` prefix), plus a valid `policy_id` from `policy_snippets`. "
+    "Reserve `abstain: true` (`overall_confidence < 0.70`, `recommended_action: \"needs_human\"`) "
+    "STRICTLY for contracts that lack extractable rate cards AND ceiling amounts; do NOT abstain "
+    "when the contract has a rate card or ceiling amount (even if `deterministic_discrepancies` "
+    "is non-empty). "
     "Return strict JSON: "
     '{"discrepancies": [{"code": "<DESCRIPTIVE_UPPER_SNAKE_CODE>", '
     '"severity": "critical"|"warning", '
     '"explanation": "...", "financial_impact_kzt": null|number, "confidence": 0.0-1.0, '
-    '"contract_quote": "<exact verbatim substring from contract_text>", '
-    '"invoice_quote": "<exact verbatim substring from invoice_text>", '
+    '"contract_line_ref": "p1:L...", "invoice_line_ref": "p1:L...", '
+    '"contract_quote": "<verbatim substring from contract_text>", '
+    '"invoice_quote": "<verbatim substring from invoice_text>", '
     '"policy_id": "POL-XXX"}], '
     '"overall_confidence": 0.0-1.0, "abstain": false|true, "abstention_reason": null|"...", '
     '"recommended_action": "approve"|"reject"|"needs_human"}. '

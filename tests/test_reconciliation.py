@@ -937,3 +937,128 @@ async def test_dual_evidence_guard_filters_ungrounded_llm_hallucinations_and_abs
     assert rep_b.recommended_action == "needs_human"
     assert rep_b.abstention_reason is not None
     assert "HIDDEN_PENALTY_CHARGE" in rep_b.abstention_reason
+
+
+@pytest.mark.asyncio
+async def test_two_stage_grounded_span_verifier_handles_paraphrase_wrap_and_rejects_bogus_refs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from docflow_kz.extract.pdf_parser import (
+        extract_pdf_bytes,
+        format_line_indexed_text,
+        resolve_verified_citation,
+    )
+
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'rec_two_stage.db'}"
+    await seed_database(db_url)
+    monkeypatch.setattr(settings, "llm_api_key", "sk-test-fake")
+
+    contract = _standard_contract_pdf(
+        extra_lines=[
+            "Clause: Travel and accommodation expenses are strictly",
+            "non-reimbursable under this agreement.",
+        ]
+    )
+    invoice = _make_pdf(
+        [
+            "INVOICE # INV-2026-401",
+            "Act signing date: 2026-06-15",
+            "Vendor: SteppeTech Service LLP",
+            "BIN: 240140000101",
+            "1. Cloud infrastructure audit | qty=1 | price=150000.00 | total=150000.00",
+            "Subtotal: 150000.00",
+            "VAT (16%): 24000.00",
+            "Grand total: 174000.00",
+            "Note: Includes airfare and hotel travel reimbursement surcharge.",
+        ]
+    )
+
+    c_doc = extract_pdf_bytes(contract, "c.pdf")
+    indexed = format_line_indexed_text(c_doc)
+    assert "[p1:L1]" in indexed
+    assert "[p1:L9]" in indexed
+
+    # 1. Line-wrapped quote resolves across 2 adjacent lines & returns EXACT verbatim PDF text
+    wrapped = resolve_verified_citation(
+        c_doc,
+        "Travel and accommodation expenses are strictly non reimbursable under this agreement",
+    )
+    assert wrapped is not None
+    assert wrapped.page == 1
+    assert "non-reimbursable" in wrapped.quote  # exact PDF hyphen preserved, never paraphrase!
+
+    # 2. Bogus line_ref pointing to unrelated line (p1:L1 = title) with fabricated quote fails!
+    bogus = resolve_verified_citation(
+        c_doc,
+        "Unilateral 5% daily penalty applies to all overdue invoices",
+        line_ref="p1:L1",
+    )
+    assert bogus is None
+
+    # 3. End-to-end LLM response with slightly paraphrased quotes + valid line_refs resolves
+    # to exact verbatim PDF lines; bogus finding in same response is dropped.
+    fake_json = json.dumps(
+        {
+            "discrepancies": [
+                {
+                    "code": "PROHIBITED_TRAVEL_EXPENSE",
+                    "severity": "critical",
+                    "explanation": "Invoice bills travel surcharge prohibited by contract.",
+                    "financial_impact_kzt": None,
+                    "confidence": 0.90,
+                    "contract_line_ref": "p1:L9",
+                    "invoice_line_ref": "p1:L9",
+                    "contract_quote": "Travel and accommodation expenses are not reimbursable",
+                    "invoice_quote": "airfare and hotel travel reimbursement fee",
+                    "policy_id": "POL-023",
+                },
+                {
+                    "code": "BOGUS_HALLUCINATION",
+                    "severity": "critical",
+                    "explanation": "Completely fabricated claim.",
+                    "financial_impact_kzt": None,
+                    "confidence": 0.90,
+                    "contract_line_ref": "p1:L1",
+                    "invoice_line_ref": "p1:L1",
+                    "contract_quote": "Arbitration in Tokyo under Japanese law",
+                    "invoice_quote": "Disputes settled in Paris court",
+                    "policy_id": "POL-011",
+                },
+            ],
+            "overall_confidence": 0.90,
+            "abstain": False,
+            "abstention_reason": None,
+            "recommended_action": "reject",
+        }
+    )
+    comp = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=fake_json))],
+        usage=SimpleNamespace(prompt_tokens=250, completion_tokens=90),
+    )
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs) -> None:
+            self.chat = SimpleNamespace(
+                completions=SimpleNamespace(create=AsyncMock(return_value=comp))
+            )
+
+    with patch("docflow_kz.agent.llm.AsyncOpenAI", _FakeClient):
+        rep = await run_reconciliation_pipeline(
+            contract_bytes=contract,
+            contract_filename="c.pdf",
+            invoice_bytes=invoice,
+            invoice_filename="i.pdf",
+            db_url=db_url,
+            provider="openai",
+            persist_run=False,
+        )
+    codes = {d.code for d in rep.discrepancies}
+    assert "PROHIBITED_TRAVEL_EXPENSE" in codes
+    assert "BOGUS_HALLUCINATION" not in codes
+    kept = next(d for d in rep.discrepancies if d.code == "PROHIBITED_TRAVEL_EXPENSE")
+    assert kept.contract_citation is not None
+    assert kept.invoice_citation is not None
+    # Returned citation quote MUST be exact verbatim PDF text, never LLM paraphrase
+    assert "non-reimbursable" in kept.contract_citation.quote
+    assert "surcharge." in kept.invoice_citation.quote
