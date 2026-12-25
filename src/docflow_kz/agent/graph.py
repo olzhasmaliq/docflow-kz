@@ -491,16 +491,18 @@ async def _verify_node(state: PipelineState) -> dict[str, Any]:
             "llm_latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
 
-    for clause_note in review.risky_clauses:
-        citation = None
-        if "Matched: '" in clause_note:
-            matched_snippet = clause_note.split("Matched: '", 1)[1].rstrip("'")
-            citation = find_citation(extracted, matched_snippet)
+    for clause_item in review.risky_clauses:
+        citation = find_citation(extracted, clause_item.quote) if clause_item.quote else None
+        message = (
+            f"{clause_item.reason} Matched: '{clause_item.quote}'"
+            if clause_item.quote
+            else clause_item.reason
+        )
         findings.append(
             Finding(
                 code="RISKY_CLAUSE",
                 severity=Severity.CRITICAL,
-                message=clause_note,
+                message=message,
                 citation=citation,
             )
         )

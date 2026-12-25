@@ -910,3 +910,91 @@ async def test_telegram_bot_enforces_allowlist_size_cap_and_payload_alignment(
     assert "tg:@cfo_user" in str(sent_json["note"])
     edited_text = fake_message.edit_text.await_args.args[0]
     assert "[token:abcdef123456] Submitted via Telegram HITL (tg:@cfo_user)" in edited_text
+
+
+@pytest.mark.asyncio
+async def test_real_llm_structured_risky_clause_resolves_exact_page_line_citation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from types import SimpleNamespace
+
+    from docflow_kz.agent.llm import _LLMJsonPayload
+
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'llm_cite.db'}"
+    await seed_database(db_url)
+    monkeypatch.setattr(settings, "llm_api_key", "sk-test-fake")
+
+    # Build a 2-page PDF with a risky penalty clause on page 2
+    pdf = FPDF()
+    pdf.add_page()
+    pdf.set_font("Helvetica", size=11)
+    for line in [
+        "INVOICE # INV-LLM-CITE-01",
+        "Date: 2026-12-25",
+        "Vendor: SteppeTech Service LLP",
+        "BIN: 240140000101",
+        "1. Cloud migration | qty=1 | price=100000.00 | total=100000.00",
+        "Subtotal: 100000.00",
+        "VAT (12%): 12000.00",
+        "Grand total: 112000.00",
+    ]:
+        pdf.cell(0, 7, line, new_x="LMARGIN", new_y="NEXT")
+    pdf.add_page()
+    pdf.cell(0, 7, "APPENDIX B: SPECIAL LIABILITY TERMS", new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(
+        0,
+        7,
+        "Clause: Unilateral penalty of 5% per day applies to late payment.",
+        new_x="LMARGIN",
+        new_y="NEXT",
+    )
+    pdf_bytes = bytes(pdf.output())
+
+    fake_json = json.dumps(
+        {
+            "risky_clauses": [
+                {
+                    "reason": "Unilateral 5%/day penalty exceeds 0.5%/day policy limit.",
+                    "quote": "Unilateral penalty of 5% per day applies to late payment.",
+                }
+            ],
+            "summary": "Excessive daily penalty detected on page 2.",
+            "recommended_action": "reject",
+        }
+    )
+    fake_completion = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=fake_json))],
+        usage=SimpleNamespace(prompt_tokens=200, completion_tokens=60),
+    )
+
+    class _FakeOpenAIClient:
+        def __init__(self, *args, **kwargs) -> None:
+            self.chat = SimpleNamespace(
+                completions=SimpleNamespace(create=AsyncMock(return_value=fake_completion))
+            )
+
+    with patch("docflow_kz.agent.llm.AsyncOpenAI", _FakeOpenAIClient):
+        record = await run_document_pipeline(
+            pdf_bytes, "llm_cite.pdf", db_url=db_url, provider="openai"
+        )
+
+    assert record.status == DocumentStatus.PENDING_REVIEW
+    assert record.recommended_action == "reject"
+    risky = [f for f in record.findings if f.code == "RISKY_CLAUSE"]
+    assert len(risky) == 1
+    assert risky[0].citation is not None
+    assert risky[0].citation.page == 2
+    assert risky[0].citation.line == 2
+    assert "Unilateral penalty of 5% per day" in risky[0].citation.quote
+
+    # Also confirm legacy plain-string coercion still works for resilient JSON parsing
+    legacy = _LLMJsonPayload.model_validate(
+        {
+            "risky_clauses": ["Penalty risk. Matched: '5% per day'"],
+            "summary": "Legacy format",
+            "recommended_action": "reject",
+        }
+    )
+    assert legacy.risky_clauses[0].reason == "Penalty risk."
+    assert legacy.risky_clauses[0].quote == "5% per day"
