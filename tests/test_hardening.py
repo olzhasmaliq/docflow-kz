@@ -130,6 +130,10 @@ async def test_reviewer_ui_and_checkpoint_endpoint(tmp_path: Path):
         ui_res = await client.get("/")
         assert ui_res.status_code == 200
         assert "DocFlow-KZ" in ui_res.text
+        assert "dropZone.addEventListener('drop'" in ui_res.text
+        assert "dragover" in ui_res.text
+        assert "data-doc-id=" in ui_res.text
+        assert "onclick=" not in ui_res.text
 
         ing = await client.post(
             "/documents/ingest",

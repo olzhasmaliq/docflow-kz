@@ -34,8 +34,9 @@
     .drop {
       display: block; border: 1.5px dashed var(--border); background: var(--tile);
       border-radius: 12px; padding: 26px 16px; text-align: center; cursor: pointer;
+      transition: border-color .15s ease, background-color .15s ease;
     }
-    .drop:hover { border-color: var(--accent); }
+    .drop:hover, .drop.drag-active { border-color: var(--accent); background: #261114; }
     .btn {
       background: var(--accent); color: #fff; border: 0; border-radius: 8px;
       padding: 10px 16px; font-family: inherit; font-weight: 700; cursor: pointer;
@@ -103,16 +104,63 @@
 
 <script>
 let selectedFile = null;
+const dropZone = document.getElementById('dropZone');
 const fileInput = document.getElementById('fileInput');
 const uploadBtn = document.getElementById('uploadBtn');
 const fileLabel = document.getElementById('fileLabel');
 const detailPane = document.getElementById('detailPane');
 const recentList = document.getElementById('recentList');
 
+function isPdfFile(file) {
+  if (!file) return false;
+  const name = (file.name || '').toLowerCase();
+  return name.endsWith('.pdf') || file.type === 'application/pdf';
+}
+
+function setSelectedFile(file) {
+  if (!file) {
+    selectedFile = null;
+    fileLabel.textContent = 'No file selected';
+    uploadBtn.disabled = true;
+    return;
+  }
+  if (!isPdfFile(file)) {
+    selectedFile = null;
+    fileLabel.textContent = 'Only .pdf files are supported';
+    uploadBtn.disabled = true;
+    return;
+  }
+  selectedFile = file;
+  fileLabel.textContent = file.name;
+  uploadBtn.disabled = false;
+}
+
 fileInput.addEventListener('change', (e) => {
-  selectedFile = e.target.files[0] || null;
-  fileLabel.textContent = selectedFile ? selectedFile.name : 'No file selected';
-  uploadBtn.disabled = !selectedFile;
+  setSelectedFile(e.target.files[0] || null);
+});
+
+['dragenter', 'dragover'].forEach((evtName) => {
+  dropZone.addEventListener(evtName, (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dropZone.classList.add('drag-active');
+  });
+});
+
+['dragleave', 'dragend'].forEach((evtName) => {
+  dropZone.addEventListener(evtName, (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dropZone.classList.remove('drag-active');
+  });
+});
+
+dropZone.addEventListener('drop', (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  dropZone.classList.remove('drag-active');
+  const dropped = e.dataTransfer && e.dataTransfer.files ? e.dataTransfer.files[0] : null;
+  setSelectedFile(dropped);
 });
 
 function badgeClass(status) {
@@ -132,39 +180,45 @@ function renderDetail(rec) {
       <div class="finding">
         <span class="badge ${f.severity === 'critical' ? 'b-bad' : 'b-warn'}">${esc(f.code)}</span>
         <div style="margin-top:6px">${esc(f.message)}</div>
-        ${f.citation ? `<div class="cite">p.${f.citation.page}:L${f.citation.line} — "${esc(f.citation.quote)}"</div>` : ''}
+        ${f.citation ? `<div class="cite">p.${esc(f.citation.page)}:L${esc(f.citation.line)} — "${esc(f.citation.quote)}"</div>` : ''}
       </div>`).join('')
     : '<div class="finding"><span class="badge b-ok">CLEAN</span> No policy or math issues detected.</div>';
 
   const traceHtml = (rec.tool_trace || []).map(t =>
-    `<div class="trace">• <b>${esc(t.tool)}</b> [${t.ok ? 'OK' : 'FAIL'}] (${t.duration_ms}ms) — ${esc(t.summary)}</div>`
+    `<div class="trace">• <b>${esc(t.tool)}</b> [${t.ok ? 'OK' : 'FAIL'}] (${esc(t.duration_ms)}ms) — ${esc(t.summary)}</div>`
   ).join('');
 
   detailPane.innerHTML = `
-    <div class="cmd">$ audit ${esc(rec.filename)} · sha256:${esc(rec.sha256.slice(0,12))}</div>
+    <div class="cmd">$ audit ${esc(rec.filename)} · sha256:${esc((rec.sha256 || '').slice(0,12))}</div>
     <div class="row" style="margin-top:0;margin-bottom:14px">
       <span class="badge ${badgeClass(rec.status)}">${esc(rec.status)}</span>
       <span class="badge">rec: ${esc(rec.recommended_action)}</span>
-      <span class="badge">pii masked: ${rec.pii_masked_count}</span>
-      <span class="badge">${esc(rec.provider)} · ${rec.latency_ms}ms</span>
+      <span class="badge">pii masked: ${esc(rec.pii_masked_count)}</span>
+      <span class="badge">${esc(rec.provider)} · ${esc(rec.latency_ms)}ms</span>
     </div>
     ${rec.vendor_check ? `<div class="sub" style="margin-bottom:8px">Vendor BIN <b>${esc(rec.vendor_check.bin)}</b>: ${esc(rec.vendor_check.legal_name || 'Unknown')} (${esc(rec.vendor_check.status)})</div>` : ''}
     ${rec.math_check ? `<div class="sub" style="margin-bottom:12px">Decimal Math: <b>${rec.math_check.passed ? 'PASSED' : 'FAILED'}</b> · Grand Total: ${esc(rec.math_check.computed_grand_total)} KZT</div>` : ''}
     <div class="cmd">Findings & Citations</div>
     ${findingsHtml}
     <div class="row">
-      <button class="btn" onclick="decide('${rec.document_id}','approve')" ${blocked ? 'disabled' : ''}>Approve</button>
-      <button class="btn btn-ghost" onclick="decide('${rec.document_id}','reject')">Reject</button>
+      <button class="btn js-decide-btn" data-doc-id="${esc(rec.document_id)}" data-decision="approve" ${blocked ? 'disabled' : ''}>Approve</button>
+      <button class="btn btn-ghost js-decide-btn" data-doc-id="${esc(rec.document_id)}" data-decision="reject">Reject</button>
       ${blocked ? '<span class="sub">Fail-closed: approval locked (HTTP 409)</span>' : ''}
     </div>
     ${rec.reviewer_note ? `<div class="sub" style="margin-top:10px">Decision note: ${esc(rec.reviewer_note)}</div>` : ''}
     <div class="cmd" style="margin-top:18px">Tool Execution Trace</div>
     ${traceHtml}
   `;
+
+  detailPane.querySelectorAll('.js-decide-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      decide(btn.dataset.docId, btn.dataset.decision);
+    });
+  });
 }
 
 async function decide(id, decision) {
-  const res = await fetch(`/approvals/${id}/decide`, {
+  const res = await fetch(`/approvals/${encodeURIComponent(id)}/decide`, {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({decision, reviewer: 'web_reviewer', note: 'Reviewed via console'})
@@ -195,17 +249,23 @@ async function loadRecent() {
   const list = await res.json();
   if (!list.length) { recentList.textContent = 'No documents audited yet.'; return; }
   recentList.innerHTML = list.slice(0, 8).map(r => `
-    <div class="item" onclick='loadOne("${r.document_id}")'>
+    <div class="item js-recent-item" data-doc-id="${esc(r.document_id)}">
       <div style="display:flex;justify-content:space-between;gap:8px">
         <b>${esc(r.filename)}</b>
         <span class="badge ${badgeClass(r.status)}">${esc(r.status)}</span>
       </div>
-      <div class="sub" style="margin-top:4px">${r.latency_ms}ms · rec: ${esc(r.recommended_action)}</div>
+      <div class="sub" style="margin-top:4px">${esc(r.latency_ms)}ms · rec: ${esc(r.recommended_action)}</div>
     </div>`).join('');
+
+  recentList.querySelectorAll('.js-recent-item').forEach((el) => {
+    el.addEventListener('click', () => {
+      loadOne(el.dataset.docId);
+    });
+  });
 }
 
 async function loadOne(id) {
-  const res = await fetch(`/documents/${id}`);
+  const res = await fetch(`/documents/${encodeURIComponent(id)}`);
   if (res.ok) renderDetail(await res.json());
 }
 loadRecent();
