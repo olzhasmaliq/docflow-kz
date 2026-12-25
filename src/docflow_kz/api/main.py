@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse
 from sqlalchemy import desc, select
+from sqlalchemy.exc import IntegrityError
 
 from docflow_kz.agent.graph import get_checkpoint_state, run_document_pipeline
 from docflow_kz.api.ui import REVIEWER_UI_HTML
@@ -21,7 +22,12 @@ from docflow_kz.db.models import (
     get_session_factory,
 )
 from docflow_kz.db.seed import seed_database
-from docflow_kz.schemas import DecisionRequest, DocumentAuditRecord, DocumentStatus
+from docflow_kz.schemas import (
+    DecisionEventRecord,
+    DecisionRequest,
+    DocumentAuditRecord,
+    DocumentStatus,
+)
 
 _MAX_LIST_LIMIT = 50
 _UPLOAD_CHUNK_BYTES = 65_536
@@ -274,6 +280,36 @@ def create_app(
             raise HTTPException(status_code=404, detail="Checkpoint not found for document.")
         return state
 
+    @application.get(
+        "/documents/{document_id}/decisions",
+        response_model=list[DecisionEventRecord],
+        dependencies=[Depends(_require_auth)],
+    )
+    async def list_document_decisions(document_id: str) -> list[DecisionEventRecord]:
+        session_factory = application.state.session_factory
+        async with session_factory() as session:
+            doc_row = await session.get(DocumentAuditRow, document_id)
+            if doc_row is None:
+                raise HTTPException(status_code=404, detail="Document not found.")
+            stmt = (
+                select(DecisionEventRow)
+                .where(DecisionEventRow.document_id == document_id)
+                .order_by(DecisionEventRow.timestamp.asc(), DecisionEventRow.id.asc())
+            )
+            events = list((await session.execute(stmt)).scalars().all())
+        return [
+            DecisionEventRecord(
+                id=ev.id,
+                document_id=ev.document_id,
+                reviewer=ev.reviewer,
+                decision=ev.decision,
+                note=ev.note,
+                previous_status=ev.previous_status,
+                timestamp=ev.timestamp,
+            )
+            for ev in events
+        ]
+
     @application.post(
         "/approvals/{document_id}/decide",
         response_model=DocumentAuditRecord,
@@ -346,7 +382,17 @@ def create_app(
             )
             row.status = new_status.value
             row.payload_json = updated.model_dump_json()
-            await session.commit()
+            try:
+                await session.commit()
+            except IntegrityError as exc:
+                await session.rollback()
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "Document already has a final decision (concurrent decision conflict); "
+                        "audit history is append-only."
+                    ),
+                ) from exc
 
         return updated
 

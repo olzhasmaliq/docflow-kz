@@ -148,3 +148,13 @@ class DocumentAuditRecord(BaseModel):
 class DecisionRequest(BaseModel):
     decision: str = Field(pattern="^(approve|reject)$")
     note: str = ""
+
+
+class DecisionEventRecord(BaseModel):
+    id: int
+    document_id: str
+    reviewer: str
+    decision: str
+    note: str = ""
+    previous_status: str
+    timestamp: datetime

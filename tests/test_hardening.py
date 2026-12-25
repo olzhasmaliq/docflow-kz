@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from decimal import Decimal
 from pathlib import Path
@@ -645,3 +646,62 @@ async def test_startup_matches_documented_env_defaults(
     app_prod = create_app(db_url=db_url, provider="mock")
     async with app_prod.router.lifespan_context(app_prod):
         assert db_models.is_db_seeded(db_url)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_decisions_enforce_unique_constraint_and_expose_decisions_endpoint(
+    tmp_path: Path,
+):
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'race_decisions.db'}"
+    await seed_database(db_url)
+    app = create_app(
+        db_url=db_url,
+        provider="mock",
+        reviewer_tokens={"tok-alice": "alice_cfo", "tok-bob": "bob_auditor"},
+    )
+    clean_bytes = (FIXTURES_DIR / "clean_01.pdf").read_bytes()
+    alice_headers = {"Authorization": "Bearer tok-alice"}
+    bob_headers = {"Authorization": "Bearer tok-bob"}
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        ing = await client.post(
+            "/documents/ingest",
+            headers=alice_headers,
+            files={"file": ("clean_01.pdf", clean_bytes, "application/pdf")},
+        )
+        assert ing.status_code == 200
+        doc_id = ing.json()["document_id"]
+
+        # Auth & 404 checks on GET /documents/{id}/decisions
+        assert (await client.get(f"/documents/{doc_id}/decisions")).status_code == 401
+        assert (
+            await client.get("/documents/does-not-exist/decisions", headers=alice_headers)
+        ).status_code == 404
+        initial = await client.get(f"/documents/{doc_id}/decisions", headers=alice_headers)
+        assert initial.status_code == 200
+        assert initial.json() == []
+
+        # Fire concurrent approve and reject requests on the same document
+        res_a, res_b = await asyncio.gather(
+            client.post(
+                f"/approvals/{doc_id}/decide",
+                headers=alice_headers,
+                json={"decision": "approve", "note": "Approved first"},
+            ),
+            client.post(
+                f"/approvals/{doc_id}/decide",
+                headers=bob_headers,
+                json={"decision": "reject", "note": "Rejected simultaneously"},
+            ),
+        )
+        assert sorted([res_a.status_code, res_b.status_code]) == [200, 409]
+
+        decisions_res = await client.get(f"/documents/{doc_id}/decisions", headers=alice_headers)
+        assert decisions_res.status_code == 200
+        events = decisions_res.json()
+        assert len(events) == 1
+        assert events[0]["document_id"] == doc_id
+        assert events[0]["reviewer"] in {"alice_cfo", "bob_auditor"}
+        assert events[0]["previous_status"] == DocumentStatus.PENDING_REVIEW.value
