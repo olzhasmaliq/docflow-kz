@@ -112,7 +112,7 @@ async def test_llm_timeout_fails_closed(tmp_path: Path):
     assert record.status == DocumentStatus.FAILED_CLOSED
     assert record.recommended_action == "reject"
     assert any(f.code == "LLM_FAIL_CLOSED" for f in record.findings)
-    checkpoint = get_checkpoint_state(record.document_id)
+    checkpoint = await get_checkpoint_state(record.document_id, db_url=db_url)
     assert checkpoint is not None
     assert checkpoint["thread_id"] == record.document_id
 
@@ -192,7 +192,7 @@ async def test_fastapi_lifespan_seeds_and_disposes_engine(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-async def test_checkpoint_does_not_persist_raw_pdf_bytes(tmp_path: Path):
+async def test_checkpoint_does_not_persist_raw_pdf_bytes_and_survives_restart(tmp_path: Path):
     db_url = f"sqlite+aiosqlite:///{tmp_path / 'no_pdf_bytes.db'}"
     await seed_database(db_url)
     clean_bytes = (FIXTURES_DIR / "clean_01.pdf").read_bytes()
@@ -200,14 +200,28 @@ async def test_checkpoint_does_not_persist_raw_pdf_bytes(tmp_path: Path):
     record = await run_document_pipeline(
         clean_bytes, "clean_01.pdf", db_url=db_url, provider="mock"
     )
-    snapshot = agent_graph._PIPELINE_GRAPH.get_state(
-        {"configurable": {"thread_id": record.document_id}}
-    )
+    assert record.document_id not in agent_graph._TRANSIENT_PDF_BYTES
+
+    # Simulate a full process restart / new worker by disposing engines and rebuilding the graph
+    await db_models.dispose_engine(db_url)
+    fresh_graph = agent_graph._build_graph(db_url)
+    snapshot = await fresh_graph.aget_state({"configurable": {"thread_id": record.document_id}})
     assert snapshot is not None
     assert "pdf_bytes" not in snapshot.values
     assert snapshot.values.get("sha256") == record.sha256
     assert snapshot.values.get("filename") == "clean_01.pdf"
-    assert record.document_id not in agent_graph._TRANSIENT_PDF_BYTES
+
+    # Also verify via a fresh FastAPI app instance
+    restarted_app = create_app(db_url=db_url, provider="mock")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=restarted_app), base_url="http://test"
+    ) as client:
+        cp = await client.get(f"/documents/{record.document_id}/checkpoint")
+        assert cp.status_code == 200
+        body = cp.json()
+        assert body["thread_id"] == record.document_id
+        assert body["recommended_action"] == "approve"
+        assert body["tool_steps"] >= 5
 
 
 @pytest.mark.asyncio

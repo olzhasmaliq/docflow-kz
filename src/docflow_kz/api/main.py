@@ -175,7 +175,7 @@ def create_app(
 
     @application.get("/documents/{document_id}/checkpoint")
     async def get_document_checkpoint(document_id: str) -> dict[str, object]:
-        state = get_checkpoint_state(document_id)
+        state = await get_checkpoint_state(document_id, db_url=active_db_url)
         if state is None:
             raise HTTPException(status_code=404, detail="Checkpoint not found for document.")
         return state

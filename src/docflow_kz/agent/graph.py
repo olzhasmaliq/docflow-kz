@@ -5,9 +5,9 @@ import time
 import uuid
 from typing import Any, TypedDict
 
-from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 
+from docflow_kz.agent.checkpointer import SQLAlchemyCheckpointSaver
 from docflow_kz.agent.llm import LLMFailClosedError, review_redacted_document
 from docflow_kz.config import settings
 from docflow_kz.db.models import get_session_factory
@@ -447,10 +447,7 @@ def _finalize_node(state: PipelineState) -> dict[str, Any]:
     }
 
 
-_CHECKPOINTER = MemorySaver()
-
-
-def _build_graph() -> Any:
+def _build_graph(db_url: str) -> Any:
     workflow = StateGraph(PipelineState)
     workflow.add_node("extract_node", _extract_node)
     workflow.add_node("security_node", _security_node)
@@ -478,15 +475,18 @@ def _build_graph() -> Any:
     workflow.add_edge("block_node", "finalize_node")
     workflow.add_edge("verify_node", "finalize_node")
     workflow.add_edge("finalize_node", END)
-    return workflow.compile(checkpointer=_CHECKPOINTER)
+    return workflow.compile(checkpointer=SQLAlchemyCheckpointSaver(db_url))
 
 
-_PIPELINE_GRAPH = _build_graph()
-
-
-def get_checkpoint_state(document_id: str) -> dict[str, Any] | None:
-    """Return persisted LangGraph checkpoint summary for a document thread."""
-    snapshot = _PIPELINE_GRAPH.get_state({"configurable": {"thread_id": document_id}})
+async def get_checkpoint_state(
+    document_id: str,
+    db_url: str | None = None,
+) -> dict[str, Any] | None:
+    """Return persisted DB-backed LangGraph checkpoint summary for a document thread."""
+    active_db_url = db_url or settings.database_url
+    await ensure_database_seeded(active_db_url)
+    graph = _build_graph(active_db_url)
+    snapshot = await graph.aget_state({"configurable": {"thread_id": document_id}})
     if not snapshot or not snapshot.values:
         return None
     vals = snapshot.values
@@ -517,6 +517,7 @@ async def run_document_pipeline(
     """Execute the full LangGraph security/verification pipeline on a PDF."""
     active_provider = (provider or settings.llm_provider).strip().lower()
     active_db_url = db_url or settings.database_url
+    await ensure_database_seeded(active_db_url)
     started = time.perf_counter()
 
     doc_id = str(uuid.uuid4())
@@ -537,9 +538,10 @@ async def run_document_pipeline(
         "started_at": started,
     }
 
+    graph = _build_graph(active_db_url)
     _TRANSIENT_PDF_BYTES[doc_id] = pdf_bytes
     try:
-        final_state = await _PIPELINE_GRAPH.ainvoke(
+        final_state = await graph.ainvoke(
             initial_state,
             config={"configurable": {"thread_id": doc_id}},
         )
