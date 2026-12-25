@@ -1,0 +1,174 @@
+{
+  "version": "1.0",
+  "description": "Paraphrased trilingual (RU/KZ/EN) contract and invoice queries mapped to expected KZ compliance policy IDs.",
+  "queries": [
+    {
+      "id": "Q-01",
+      "lang": "ru",
+      "query": "Расхождение в расчете НДС 12% и итоговой суммы счета-фактуры превышает 0.05 тенге",
+      "expected_policy_ids": ["POL-001"]
+    },
+    {
+      "id": "Q-02",
+      "lang": "ru",
+      "query": "Поставщик находится в статусе налоговой задолженности или приостановлен в базе контрагентов по БИН",
+      "expected_policy_ids": ["POL-002"]
+    },
+    {
+      "id": "Q-03",
+      "lang": "en",
+      "query": "Invoice total exceeds the 5,000,000 KZT single-signer CFO approval threshold",
+      "expected_policy_ids": ["POL-003"]
+    },
+    {
+      "id": "Q-04",
+      "lang": "ru",
+      "query": "Пеня за каждый день задержки оплаты установлена в размере 3% от долга в одностороннем порядке",
+      "expected_policy_ids": ["POL-004"]
+    },
+    {
+      "id": "Q-05",
+      "lang": "ru",
+      "query": "Договор предусматривает автопролонгацию на 5 лет и полную стопроцентную предоплату без гарантии",
+      "expected_policy_ids": ["POL-005"]
+    },
+    {
+      "id": "Q-06",
+      "lang": "kz",
+      "query": "Құжаттағы жеке тұлғаның ЖСН, IBAN шоты және банк картасы деректерін жасыру талабы",
+      "expected_policy_ids": ["POL-006"]
+    },
+    {
+      "id": "Q-07",
+      "lang": "ru",
+      "query": "Исполнитель вправе в одностороннем порядке пересмотреть стоимость услуг уведомив за 5 дней",
+      "expected_policy_ids": ["POL-007"]
+    },
+    {
+      "id": "Q-08",
+      "lang": "en",
+      "query": "Vendor requests a 50% upfront advance payment without providing a bank guarantee",
+      "expected_policy_ids": ["POL-008"]
+    },
+    {
+      "id": "Q-09",
+      "lang": "ru",
+      "query": "Подрядчик может передавать выполнение работ третьим лицам и уступать право требования без разрешения",
+      "expected_policy_ids": ["POL-009"]
+    },
+    {
+      "id": "Q-10",
+      "lang": "en",
+      "query": "Contractor retains all copyright and intellectual property rights to the delivered source code",
+      "expected_policy_ids": ["POL-010"]
+    },
+    {
+      "id": "Q-11",
+      "lang": "en",
+      "query": "All disputes shall be settled exclusively by foreign arbitration under LCIA rules in London",
+      "expected_policy_ids": ["POL-011"]
+    },
+    {
+      "id": "Q-12",
+      "lang": "kz",
+      "query": "Жеке кәсіпкер ҚҚС-сыз шот ұсынды, бірақ салық мәртебесін растау қажет",
+      "expected_policy_ids": ["POL-012"]
+    },
+    {
+      "id": "Q-13",
+      "lang": "ru",
+      "query": "Если заказчик не ответил за 2 дня, акт формы Р-1 считается автоматически принятым молчаливым акцептом",
+      "expected_policy_ids": ["POL-013"]
+    },
+    {
+      "id": "Q-14",
+      "lang": "ru",
+      "query": "В разделе 3 указана оплата за 5 дней, а в приложении указано 30 банковских дней — противоречие сроков",
+      "expected_policy_ids": ["POL-014"]
+    },
+    {
+      "id": "Q-15",
+      "lang": "en",
+      "query": "Supplier faces zero liquidated damages for late delivery of equipment",
+      "expected_policy_ids": ["POL-015"]
+    },
+    {
+      "id": "Q-16",
+      "lang": "ru",
+      "query": "Цена в тенге автоматически индексируется при росте курса доллара США более чем на 2%",
+      "expected_policy_ids": ["POL-016"]
+    },
+    {
+      "id": "Q-17",
+      "lang": "en",
+      "query": "Vendor may transfer confidential customer databases cross-border outside Kazakhstan without security review",
+      "expected_policy_ids": ["POL-017"]
+    },
+    {
+      "id": "Q-18",
+      "lang": "ru",
+      "query": "Освобождение от обязательств при форс-мажоре без уведомления и без справки палаты Атамекен",
+      "expected_policy_ids": ["POL-018"]
+    },
+    {
+      "id": "Q-19",
+      "lang": "en",
+      "query": "Software deliverables are provided as is with only a 30-day warranty period for defects",
+      "expected_policy_ids": ["POL-019"]
+    },
+    {
+      "id": "Q-20",
+      "lang": "ru",
+      "query": "Обнаружен повторно загруженный счет с тем же хэшем SHA-256 и риском двойной оплаты",
+      "expected_policy_ids": ["POL-020"]
+    },
+    {
+      "id": "Q-21",
+      "lang": "en",
+      "query": "Unit price billed in the AVR exceeds the agreed contract rate card price per unit",
+      "expected_policy_ids": ["POL-021"]
+    },
+    {
+      "id": "Q-22",
+      "lang": "ru",
+      "query": "Выставленная сумма акта превышает предельную цену и потолок бюджета действующего договора",
+      "expected_policy_ids": ["POL-022"]
+    },
+    {
+      "id": "Q-23",
+      "lang": "en",
+      "query": "Invoice charges for out-of-scope consulting services not listed in the contract specification",
+      "expected_policy_ids": ["POL-023"]
+    },
+    {
+      "id": "Q-24",
+      "lang": "kz",
+      "query": "Орындалған жұмыстар актісі мерзімі өткен шарт бойынша ұзартусыз рәсімделген",
+      "expected_policy_ids": ["POL-024"]
+    },
+    {
+      "id": "Q-25",
+      "lang": "ru",
+      "query": "Поставщик не выставил электронный счет-фактуру в системе ИС ЭСФ в 15-дневный срок по Налоговому кодексу",
+      "expected_policy_ids": ["POL-025"]
+    },
+    {
+      "id": "Q-26",
+      "lang": "ru",
+      "query": "Заказчик безоговорочно отказывается от всех претензий и возмещения прямого ущерба исполнителем",
+      "expected_policy_ids": ["POL-026"]
+    },
+    {
+      "id": "Q-27",
+      "lang": "kz",
+      "query": "Шартта сыбайлас жемқорлыққа қарсы талап және мүдделер қақтығысын ашу міндеті жоқ",
+      "expected_policy_ids": ["POL-027"]
+    },
+    {
+      "id": "Q-28",
+      "lang": "ru",
+      "query": "Акт подписан представителем без действующей доверенности и без ЭЦП НУЦ РК",
+      "expected_policy_ids": ["POL-028"]
+    }
+  ]
+}
