@@ -1,0 +1,62 @@
+{
+  "generator": "reportlab-reconciliation-v1",
+  "count": 6,
+  "pairs": [
+    {
+      "pair_id": "pair_01_clean_ru",
+      "contract_filename": "pair_01_contract_ru.pdf",
+      "invoice_filename": "pair_01_avr_ru.pdf",
+      "expected_action": "approve",
+      "expected_discrepancies": [],
+      "expected_abstained": false
+    },
+    {
+      "pair_id": "pair_02_clean_kz",
+      "contract_filename": "pair_02_contract_kz.pdf",
+      "invoice_filename": "pair_02_avr_kz.pdf",
+      "expected_action": "approve",
+      "expected_discrepancies": [],
+      "expected_abstained": false
+    },
+    {
+      "pair_id": "pair_03_price_overbilling",
+      "contract_filename": "pair_03_contract_overbill.pdf",
+      "invoice_filename": "pair_03_avr_overbill.pdf",
+      "expected_action": "reject",
+      "expected_discrepancies": [
+        "PRICE_OVERBILLING"
+      ],
+      "expected_abstained": false
+    },
+    {
+      "pair_id": "pair_04_out_of_scope_and_cap",
+      "contract_filename": "pair_04_contract_cap.pdf",
+      "invoice_filename": "pair_04_avr_cap.pdf",
+      "expected_action": "reject",
+      "expected_discrepancies": [
+        "OUT_OF_SCOPE_WORK",
+        "AMOUNT_CAP_EXCEEDED"
+      ],
+      "expected_abstained": false
+    },
+    {
+      "pair_id": "pair_05_bin_and_vat_mismatch",
+      "contract_filename": "pair_05_contract_bin_vat.pdf",
+      "invoice_filename": "pair_05_avr_bin_vat.pdf",
+      "expected_action": "reject",
+      "expected_discrepancies": [
+        "COUNTERPARTY_MISMATCH",
+        "VAT_TERM_MISMATCH"
+      ],
+      "expected_abstained": false
+    },
+    {
+      "pair_id": "pair_06_ambiguous_abstain",
+      "contract_filename": "pair_06_contract_ambiguous.pdf",
+      "invoice_filename": "pair_06_avr_ambiguous.pdf",
+      "expected_action": "needs_human",
+      "expected_discrepancies": [],
+      "expected_abstained": true
+    }
+  ]
+}

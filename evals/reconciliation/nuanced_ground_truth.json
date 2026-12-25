@@ -1,0 +1,48 @@
+{
+  "generator": "reportlab-nuanced-v1",
+  "count": 6,
+  "fixtures": [
+    {
+      "filename": "nuanced_01_unilateral_price_change.pdf",
+      "expected_risky": true,
+      "expected_action": "reject",
+      "expected_policy_id": "POL-007",
+      "risk_type": "unilateral_price_modification"
+    },
+    {
+      "filename": "nuanced_02_hidden_ip_retention.pdf",
+      "expected_risky": true,
+      "expected_action": "reject",
+      "expected_policy_id": "POL-010",
+      "risk_type": "hidden_ip_retention"
+    },
+    {
+      "filename": "nuanced_03_foreign_arbitration.pdf",
+      "expected_risky": true,
+      "expected_action": "reject",
+      "expected_policy_id": "POL-011",
+      "risk_type": "foreign_arbitration"
+    },
+    {
+      "filename": "nuanced_04_subcontracting_and_contradiction.pdf",
+      "expected_risky": true,
+      "expected_action": "reject",
+      "expected_policy_id": "POL-009",
+      "risk_type": "unauthorized_subcontracting_and_payment_contradiction"
+    },
+    {
+      "filename": "nuanced_05_hard_negative_safe_ru.pdf",
+      "expected_risky": false,
+      "expected_action": "approve",
+      "expected_policy_id": null,
+      "risk_type": "hard_negative_safe"
+    },
+    {
+      "filename": "nuanced_06_hard_negative_safe_en.pdf",
+      "expected_risky": false,
+      "expected_action": "approve",
+      "expected_policy_id": null,
+      "risk_type": "hard_negative_safe"
+    }
+  ]
+}
