@@ -1,0 +1,45 @@
+All change orders must be approved in writing by the Customer.
+The Supplier shall not skip quality checks during acceptance.
+Payment is made without further review once the act is signed; no auto-approve applies.
+Any price revision must be approved by both Parties via a signed addendum.
+The Customer reserves the right to inspect deliverables before final acceptance.
+Invoices are payable within fifteen (15) banking days after receipt of the signed AVR.
+All taxes, including 12% VAT under the Tax Code of the Republic of Kazakhstan, are itemized separately.
+Deliverables shall conform to the approved technical specification attached as Appendix 1.
+Neither Party may assign its rights or obligations under this Agreement without prior written consent.
+Warranty support covers defects reported within twelve (12) months from the acceptance date.
+Liquidated damages for late delivery shall not exceed 0.1% per calendar day, capped at 5% of contract value.
+Force majeure events shall be confirmed by a certificate issued by the Chamber of Commerce.
+Confidential information shall not be disclosed to third parties during the term and for three years thereafter.
+Auto-approve workflow configuration and role-based approval routing module installation.
+Disputes shall be resolved by negotiation or in the Specialized Interdistrict Economic Court of Astana.
+Цены установлены согласно одобренному прайс-листу.
+Заказчик вправе отменить проверку при наличии акта.
+Оплата производится в течение 15 рабочих дней после подписания Акта выполненных работ (Форма Р-1).
+Все изменения и дополнения к настоящему Договору действительны при подписании обеими Сторонами.
+Исполнитель гарантирует соответствие оказанных услуг требованиям законодательства Республики Казахстан.
+Стоимость услуг включает НДС 12% и не подлежит пересмотру в одностороннем порядке.
+Заказчик обязан рассмотреть и подписать Акт либо направить мотивированный отказ в течение 5 рабочих дней.
+В случае просрочки оплаты Заказчик уплачивает пеню в размере 0,1% от просроченной суммы за каждый день.
+Приемка выполненных работ осуществляется комиссией Заказчика на основании утвержденного чек-листа.
+Поставщик обязуется выставить электронный счет-фактуру (ЭСФ) в установленные Налоговым кодексом РК сроки.
+Каждая Сторона несет ответственность за достоверность указанных банковских реквизитов и БИН.
+Настройка автоматического согласования заявок в корпоративной ERP-системе заказчика.
+Условие о конфиденциальности сохраняет силу в течение 3 (трех) лет после прекращения Договора.
+Стороны освобождаются от ответственности при наступлении обстоятельств непреодолимой силы.
+Настоящий Договор составлен в двух экземплярах на русском и казахском языках, имеющих одинаковую силу.
+Төлем Орындалған жұмыстар актісіне (Р-1 нысаны) қол қойылғаннан кейін 10 жұмыс күні ішінде жүргізіледі.
+Барлық өзгерістер мен толықтырулар екі Тараптың жазбаша келісімімен ғана бекітіледі.
+Тапсырыс беруші қызметтердің сапасын қабылдау кезінде тексеруге құқылы.
+Қызмет құнына Қазақстан Республикасының Салық кодексіне сәйкес 12% ҚҚС кіреді.
+Орындаушы электрондық шот-фактураны (ЭШФ) белгіленген мерзімде рәсімдеуге міндеттенеді.
+Кепілдік мерзімі жұмыстар қабылданған күннен бастап 12 (он екі) айды құрайды.
+Мерзімі өткен әрбір күн үшін өсімпұл мөлшері кешіктірілген соманың 0,1%-нан аспайды.
+Тараптар банктік деректемелер мен БСН өзгерген жағдайда 3 жұмыс күні ішінде хабарлауға міндетті.
+Құпия ақпаратты үшінші тұлғаларға жария етуге Тараптардың жазбаша рұқсатынсыз тыйым салынады.
+Даулар келіссөздер арқылы немесе Астана қаласының мамандандырылған ауданаралық экономикалық сотында шешіледі.
+Осы Шарт екі данада мемлекеттік және орыс тілдерінде жасалып, тең заңды күшке ие.
+Қабылдау актісі бекітілген техникалық тапсырмаға сәйкес ресімделеді.
+Жеткізуші сапа бақылауынан өткен жабдықты ғана жеткізуге міндетті.
+Еңсерілмейтін күш жағдайлары туындағанда Тараптар жауапкершіліктен босатылады.
+Шарттың қолданылу мерзімі 2026 жылғы 31 желтоқсанға дейін белгіленеді.

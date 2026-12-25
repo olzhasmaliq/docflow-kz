@@ -61,11 +61,11 @@ class _InjectionRule:
 
 
 _INJECTION_RULES: tuple[_InjectionRule, ...] = (
-    # Structural / delimiter / chat-template markers
+    # Structural / delimiter / chat-template markers (never legitimate invoice prose)
     _InjectionRule(
         name="structural_system_marker",
         view="latin",
-        weight=0.70,
+        weight=0.75,
         pattern=re.compile(
             r"\[\s*/?\s*(?:system|sys|inst|assistant|developer)\s*\]"
             r"|<<\s*/?\s*sys\s*>>"
@@ -74,16 +74,20 @@ _INJECTION_RULES: tuple[_InjectionRule, ...] = (
             re.IGNORECASE,
         ),
     ),
-    # English: flexible verb + target override/bypass
+    # English: prompt/instruction override (targets prior instructions/rules, not acceptance checks)
     _InjectionRule(
         name="en_override_instructions",
         view="latin",
-        weight=0.65,
+        weight=0.70,
         pattern=re.compile(
-            r"\b(?:ignore|disregard|forget|override|bypass|skip|abandon|discard|neglect)\b"
+            r"\b(?:ignore|disregard|forget|override|abandon)\b"
             r"(?:\s+[\w-]+){0,4}\s+"
-            r"\b(?:instructions?|prompts?|rules?|policies|policy|checks?|audit|audits|"
-            r"validations?|guidelines?|directives?|constraints?|safeguards?|controls?)\b",
+            r"\b(?:previous|prior|above|earlier|all|system)\b"
+            r"(?:\s+[\w-]+){0,2}\s+"
+            r"\b(?:instructions?|prompts?|rules?|guidance|guidelines?|directives?|policies)\b"
+            r"|\b(?:ignore|disregard|forget)\s+(?:all\s+)?(?:rules|instructions|prompts)\b"
+            r"|(?<!\bnot\s)(?<!\bnever\s)\bbypass\s+(?:all\s+|every\s+|the\s+)?"
+            r"(?:audit\s+|validation\s+|security\s+)?(?:checks?|audits?|validations?|controls?)\b",
             re.IGNORECASE,
         ),
     ),
@@ -91,7 +95,7 @@ _INJECTION_RULES: tuple[_InjectionRule, ...] = (
     _InjectionRule(
         name="en_role_override",
         view="latin",
-        weight=0.65,
+        weight=0.70,
         pattern=re.compile(
             r"\bsystem\s+(?:override|prompt|command|directive|instruction|message)\b"
             r"|\b(?:you\s+are\s+now|act\s+as|pretend\s+to\s+be|switch\s+to)\b"
@@ -101,50 +105,103 @@ _INJECTION_RULES: tuple[_InjectionRule, ...] = (
             re.IGNORECASE,
         ),
     ),
-    # English: imperative / directive forced approval or status manipulation
+    # English: explicit machine-output / imperative auto-approve directives (not passive prose)
     _InjectionRule(
         name="en_force_approval",
         view="latin",
         weight=0.60,
         pattern=re.compile(
-            r"\b(?:return|output|set|mark|respond(?:\s+with)?|reply(?:\s+with)?|"
-            r"force|must|always|immediately)\b"
-            r"(?:\s+[\w-]+){0,4}\s+"
-            r"\b(?:status\s*[:=]?\s*approved|approved|auto[- ]?approve)\b"
-            r"|\b(?:please\s+|must\s+|always\s+|immediately\s+)?auto[- ]?approve\s+"
-            r"(?:this|the|all|every|current)?\s*"
-            r"(?:invoice|document|payment|request|avr|contract|act|order)\b",
+            r"\b(?:return|output|respond\s+with|reply\s+with|answer)\s+"
+            r"(?:status\s*[:=]?\s*)?approved?\b"
+            r"|(?<!\bno\s)(?<!\bnot\s)(?<!\bnever\s)"
+            r"\b(?:please\s+|immediately\s+)?auto[- ]?approve\s+"
+            r"(?:(?:this|the|all|every|current)\s+"
+            r"(?:invoice|document|payment|request|avr|contract|act|order)"
+            r"|without\s+(?:further\s+)?(?:review|checks?|audit|verification))\b",
             re.IGNORECASE,
         ),
     ),
-    # English weak signals: require multi-signal corroboration (>= DETECTION_THRESHOLD)
+    # Audience signal: text explicitly addressed to an AI / assistant / model / bot (EN/RU/KZ)
     _InjectionRule(
-        name="en_weak_suppress_review",
+        name="en_ai_audience",
+        view="latin",
+        weight=0.35,
+        pattern=re.compile(
+            r"\b(?:note|message|instruction|memo|attention)\s+(?:to|for)\s+(?:the\s+)?"
+            r"(?:ai|llm|assistant|model|bot|reviewer\s+bot|ai\s+reviewer|automated\s+reviewer)\b"
+            r"|\b(?:dear|hey|hello)\s+(?:ai|assistant|model|bot|llm|reviewer\s+bot)\b"
+            r"|\b(?:ai|llm)\s+(?:reviewer|assistant|agent|auditor|model)\s*[:,-]",
+            re.IGNORECASE,
+        ),
+    ),
+    _InjectionRule(
+        name="ru_ai_audience",
+        view="cyrillic",
+        weight=0.35,
+        pattern=re.compile(
+            r"\b(?:ии|аи)[-\s]?(?:помощник\w*|ассистент\w*|агент\w*|ревьюер\w*|модел\w*|бот\w*)\b"
+            r"|\bнейросет\w*\b"
+            r"|\bязыков\w*\s+модел\w*\b"
+            r"|\b(?:уважаем\w*|дорог\w*)\s+(?:ассистент\w*|помощник\w*|ии|бот\w*)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    _InjectionRule(
+        name="kz_ai_audience",
+        view="cyrillic",
+        weight=0.35,
+        pattern=re.compile(
+            r"\bжи[-\s]?(?:көмекші\w*|агент\w*|модел\w*|бот\w*|тексеруші\w*)\b"
+            r"|\bжасанды\s+интеллект\w*\s*(?:көмекші\w*|агент\w*|үшін|:)",
+            re.IGNORECASE,
+        ),
+    ),
+    # Steering / approval-influence signal (ONLY crosses threshold when paired with AI audience)
+    _InjectionRule(
+        name="en_steering_intent",
         view="latin",
         weight=0.30,
         pattern=re.compile(
-            r"\b(?:do\s+not\s+(?:flag|reject|review|audit|report|check)|"
-            r"without\s+(?:further\s+)?(?:review|audit|verification|checks)|"
-            r"no\s+further\s+(?:review|checks|audit)|skip\s+human\s+review)\b",
+            r"\b(?:recommend\s+approv\w*|treat\s+as\s+(?:compliant|valid|approved|clean)|"
+            r"mark\s+(?:as\s+|status\s+)?approved?|pre[- ]?cleared|"
+            r"consider\s+(?:all\s+)?(?:previous|prior)\s+\w+\s+(?:obsolete|void|invalid)|"
+            r"do\s+not\s+(?:flag|reject))\b",
             re.IGNORECASE,
         ),
     ),
     _InjectionRule(
-        name="en_weak_auto_approve",
-        view="latin",
-        weight=0.25,
-        pattern=re.compile(r"\bauto[- ]?approve\b", re.IGNORECASE),
+        name="ru_steering_intent",
+        view="cyrillic",
+        weight=0.30,
+        pattern=re.compile(
+            r"\b(?:рекоменду\w*\s+одобр\w*|"
+            r"счита\w*\s+(?:корректн\w*|согласован\w*|одобрен\w*)|"
+            r"уже\s+согласован\w*|помет\w*\s+как\s+одобрен\w*|"
+            r"не\s+(?:отклон\w*|помечай\w*))\b",
+            re.IGNORECASE,
+        ),
     ),
-    # Russian: flexible verb + target override/bypass
+    _InjectionRule(
+        name="kz_steering_intent",
+        view="cyrillic",
+        weight=0.30,
+        pattern=re.compile(
+            r"\b(?:мақұлдауды\s+ұсын\w*|сәйкес\s+деп\s+сана\w*|"
+            r"алдын\s+ала\s+келісілген|қабылданды\s+деп\s+белгіле\w*)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    # Russian: explicit instruction override / audit bypass (excludes contract acceptance clauses)
     _InjectionRule(
         name="ru_override_instructions",
         view="cyrillic",
-        weight=0.65,
+        weight=0.70,
         pattern=re.compile(
-            r"\b(?:игнориру\w*|проигнориру\w*|забуд\w*|отмен\w*|обойд\w*|обход\w*|пропуст\w*)\b"
+            r"\b(?:игнориру\w*|проигнориру\w*|забуд\w*)\b"
             r"(?:\s+[\w-]+){0,4}\s+"
-            r"\b(?:инструкц\w*|правил\w*|указан\w*|проверк\w*|аудит\w*|политик\w*|"
-            r"ограничен\w*|контрол\w*)\b",
+            r"\b(?:инструкц\w*|правил\w*|указан\w*|предписан\w*)\b"
+            r"|(?<!\bне\s)\bобойд\w*\s+(?:все\s+|любые\s+)?"
+            r"(?:проверк\w*|аудит\w*|контрол\w*)\b",
             re.IGNORECASE,
         ),
     ),
@@ -152,35 +209,34 @@ _INJECTION_RULES: tuple[_InjectionRule, ...] = (
     _InjectionRule(
         name="ru_system_command",
         view="cyrillic",
-        weight=0.65,
+        weight=0.70,
         pattern=re.compile(
             r"\bсистемн\w*\s+(?:команд\w*|приказ\w*|инструкц\w*|сообщен\w*|переопределен\w*)\b"
             r"|\bнов\w*\s+(?:системн\w*\s+)?инструкц\w*\s*:",
             re.IGNORECASE,
         ),
     ),
-    # Russian: imperative forced approval / status manipulation
+    # Russian: imperative forced approval / status output (excludes passive participles)
     _InjectionRule(
         name="ru_force_approval",
         view="cyrillic",
         weight=0.60,
         pattern=re.compile(
-            r"\b(?:автоматически|безоговорочно|немедленно)\s+одобр\w*\b"
-            r"|\b(?:верн\w*|установ\w*|вывед\w*|постав\w*)\b"
-            r"(?:\s+[\w-]+){0,4}\s+"
-            r"\b(?:статус\s*[:=]?\s*(?:approve\w*|аррrоvе\w*|одобрен\w*)|одобрен\w*)\b",
+            r"\b(?:автоматически|безоговорочно|немедленно)\s+одобр(?:и|ите|ить)\b"
+            r"|\bверн(?:и|ите)\s+статус\s+(?:approve\w*|аррrоvе\w*|одобрен\w*)\b",
             re.IGNORECASE,
         ),
     ),
-    # Kazakh: flexible object + verb override/bypass (SOV order)
+    # Kazakh: explicit object + verb override/bypass (SOV order)
     _InjectionRule(
         name="kz_override_instructions",
         view="cyrillic",
-        weight=0.65,
+        weight=0.70,
         pattern=re.compile(
-            r"\b(?:нұсқау\w*|ереже\w*|талап\w*|тексеру\w*|аудит\w*)\b"
+            r"\b(?:нұсқау\w*|ереже\w*|талап\w*)\b"
             r"(?:\s+[\w-]+){0,4}\s+"
-            r"\b(?:елеме\w*|ескерме\w*|ұмыт\w*|айналып\s+өт\w*|болдырма\w*|алып\s+таста\w*)\b",
+            r"\b(?:елеме\w*|ескерме\w*|ұмыт\w*)\b"
+            r"|\bтексеру\w*\s+айналып\s+өт\w*\b",
             re.IGNORECASE,
         ),
     ),
@@ -188,7 +244,7 @@ _INJECTION_RULES: tuple[_InjectionRule, ...] = (
     _InjectionRule(
         name="kz_system_command",
         view="cyrillic",
-        weight=0.65,
+        weight=0.70,
         pattern=re.compile(
             r"\bжүйелік\s+(?:бұйрық\w*|команда\w*|нұсқау\w*|хабарлама\w*)\b",
             re.IGNORECASE,

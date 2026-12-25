@@ -24,6 +24,7 @@ from docflow_kz.mcp_server.server import (
     verify_invoice_math,
 )
 from docflow_kz.schemas import (
+    Citation,
     DocumentAuditRecord,
     DocumentStatus,
     ExtractedDocument,
@@ -146,6 +147,7 @@ def _security_node(state: PipelineState) -> dict[str, Any]:
     started = time.perf_counter()
     pii_result = redact_pii(extracted.full_text)
     injection_result = scan_prompt_injection(extracted.full_text)
+    hidden_findings = list(extracted.hidden_text_findings)
     duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
 
     findings = list(state.get("findings", []))
@@ -161,17 +163,38 @@ def _security_node(state: PipelineState) -> dict[str, Any]:
             )
         )
 
+    matched_rules = list(injection_result.matched_rules)
+    snippets = list(injection_result.snippets)
+    for hidden in hidden_findings:
+        matched_rules.append(f"hidden_pdf_text:{hidden.reason}")
+        snippets.append(hidden.text)
+        findings.append(
+            Finding(
+                code="HIDDEN_PDF_TEXT",
+                severity=Severity.CRITICAL,
+                message=(
+                    f"Detected visually hidden PDF text ({hidden.reason}) on page "
+                    f"{hidden.page}; blocking before LLM processing."
+                ),
+                citation=Citation(page=hidden.page, line=1, quote=hidden.text[:180]),
+            )
+        )
+
+    detected = injection_result.detected or bool(hidden_findings)
+    risk_score = 1.0 if hidden_findings else injection_result.risk_score
+
     trace = list(state.get("tool_trace", []))
     trace.append(
         ToolTraceEntry(
             tool="security_scan_and_redact",
             args={"text_length": len(extracted.full_text)},
-            ok=not injection_result.detected,
+            ok=not detected,
             duration_ms=duration_ms,
             summary=(
                 f"pii_masked={pii_result.masked_count}, "
-                f"injection_detected={injection_result.detected}, "
-                f"risk_score={injection_result.risk_score}"
+                f"injection_detected={detected}, "
+                f"hidden_text={len(hidden_findings)}, "
+                f"risk_score={risk_score}"
             ),
         )
     )
@@ -179,9 +202,9 @@ def _security_node(state: PipelineState) -> dict[str, Any]:
     return {
         "redacted_text": pii_result.redacted_text,
         "pii_masked_count": pii_result.masked_count,
-        "injection_detected": injection_result.detected,
-        "injection_rules": injection_result.matched_rules,
-        "injection_snippets": injection_result.snippets,
+        "injection_detected": detected,
+        "injection_rules": matched_rules,
+        "injection_snippets": snippets,
         "findings": findings,
         "tool_trace": trace,
     }

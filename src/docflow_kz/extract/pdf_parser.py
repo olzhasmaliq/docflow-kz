@@ -12,6 +12,7 @@ from docflow_kz.schemas import (
     Citation,
     ExtractedDocument,
     ExtractedPage,
+    HiddenTextFinding,
     LineItem,
     ParsedInvoice,
 )
@@ -104,10 +105,95 @@ def _clean_table(raw_table: list[list[str | None]]) -> list[list[str]]:
     return cleaned_rows
 
 
+_TINY_FONT_MAX_PT = 2.5
+_MIN_HIDDEN_CHARS = 4
+
+
+def _is_near_white_color(color: object) -> bool:
+    if color is None:
+        return False
+    if isinstance(color, (int, float)):
+        return float(color) >= 0.95
+    if isinstance(color, (tuple, list)):
+        nums = [float(v) for v in color if isinstance(v, (int, float))]
+        if len(nums) == 1:
+            return nums[0] >= 0.95
+        if len(nums) == 3:
+            return all(v >= 0.95 for v in nums)
+        if len(nums) == 4:
+            # CMYK: near-white when all ink channels are ~0
+            return all(v <= 0.05 for v in nums)
+    return False
+
+
+def _char_on_dark_rect(
+    ch: dict[str, object],
+    dark_rects: list[tuple[float, float, float, float]],
+) -> bool:
+    cx = (float(ch.get("x0", 0.0)) + float(ch.get("x1", 0.0))) / 2.0
+    cy = (float(ch.get("top", 0.0)) + float(ch.get("bottom", 0.0))) / 2.0
+    for rx0, rtop, rx1, rbottom in dark_rects:
+        if rx0 <= cx <= rx1 and rtop <= cy <= rbottom:
+            return True
+    return False
+
+
+def _detect_hidden_page_text(page: object, page_idx: int) -> list[HiddenTextFinding]:
+    """Detect text extracted by pdfplumber that is visually concealed from a human reader."""
+    width = float(getattr(page, "width", 0.0) or 0.0)
+    height = float(getattr(page, "height", 0.0) or 0.0)
+    chars: list[dict[str, object]] = list(getattr(page, "chars", []) or [])
+    if not chars:
+        return []
+
+    dark_rects: list[tuple[float, float, float, float]] = []
+    for rect in getattr(page, "rects", []) or []:
+        fill = rect.get("non_stroking_color")
+        if fill is not None and not _is_near_white_color(fill):
+            dark_rects.append(
+                (
+                    float(rect.get("x0", 0.0)),
+                    float(rect.get("top", 0.0)),
+                    float(rect.get("x1", 0.0)),
+                    float(rect.get("bottom", 0.0)),
+                )
+            )
+
+    buckets: dict[str, list[str]] = {"white_text": [], "tiny_font": [], "off_page": []}
+    for ch in chars:
+        glyph = str(ch.get("text", ""))
+        if not glyph:
+            continue
+        x0 = float(ch.get("x0", 0.0))
+        x1 = float(ch.get("x1", 0.0))
+        top = float(ch.get("top", 0.0))
+        bottom = float(ch.get("bottom", 0.0))
+        size = float(ch.get("size", 0.0) or 0.0)
+        color = ch.get("non_stroking_color")
+
+        if width > 0 and height > 0 and (x1 < 0 or x0 > width or bottom < 0 or top > height):
+            buckets["off_page"].append(glyph)
+            continue
+        if 0 < size <= _TINY_FONT_MAX_PT:
+            buckets["tiny_font"].append(glyph)
+            continue
+        if _is_near_white_color(color) and not _char_on_dark_rect(ch, dark_rects):
+            buckets["white_text"].append(glyph)
+
+    findings: list[HiddenTextFinding] = []
+    for reason, glyphs in buckets.items():
+        non_ws = sum(1 for g in glyphs if not g.isspace())
+        if non_ws >= _MIN_HIDDEN_CHARS:
+            text = re.sub(r"\s+", " ", "".join(glyphs)).strip()
+            findings.append(HiddenTextFinding(page=page_idx, reason=reason, text=text[:120]))
+    return findings
+
+
 def extract_pdf_bytes(data: bytes, filename: str = "document.pdf") -> ExtractedDocument:
-    """Extract per-page lines, tables, and full text from raw PDF bytes."""
+    """Extract per-page lines, tables, hidden-text anomalies, and full text from raw PDF bytes."""
     sha256 = hashlib.sha256(data).hexdigest()
     pages: list[ExtractedPage] = []
+    hidden_findings: list[HiddenTextFinding] = []
 
     with pdfplumber.open(io.BytesIO(data)) as pdf:
         for page_idx, page in enumerate(pdf.pages, start=1):
@@ -116,6 +202,7 @@ def extract_pdf_bytes(data: bytes, filename: str = "document.pdf") -> ExtractedD
             raw_tables = page.extract_tables() or []
             tables = [cleaned for tbl in raw_tables if (cleaned := _clean_table(tbl))]
             pages.append(ExtractedPage(page=page_idx, lines=lines, tables=tables))
+            hidden_findings.extend(_detect_hidden_page_text(page, page_idx))
 
     full_text = "\n".join(line for page in pages for line in page.lines)
     return ExtractedDocument(
@@ -124,6 +211,7 @@ def extract_pdf_bytes(data: bytes, filename: str = "document.pdf") -> ExtractedD
         page_count=len(pages),
         full_text=full_text,
         pages=pages,
+        hidden_text_findings=hidden_findings,
     )
 
 

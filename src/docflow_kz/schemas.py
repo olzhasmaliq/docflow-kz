@@ -68,12 +68,19 @@ class ExtractedPage(BaseModel):
     tables: list[list[list[str]]] = Field(default_factory=list)
 
 
+class HiddenTextFinding(BaseModel):
+    page: int = Field(ge=1)
+    reason: str  # "white_text" | "tiny_font" | "off_page"
+    text: str
+
+
 class ExtractedDocument(BaseModel):
     filename: str
     sha256: str
     page_count: int
     full_text: str
     pages: list[ExtractedPage]
+    hidden_text_findings: list[HiddenTextFinding] = Field(default_factory=list)
 
 
 class ParsedInvoice(BaseModel):
