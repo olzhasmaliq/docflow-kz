@@ -39,6 +39,10 @@ from docflow_kz.schemas import (
 )
 from docflow_kz.security.injection import scan_prompt_injection
 from docflow_kz.security.pii import redact_extracted_document, redact_pii
+from docflow_kz.tax import TAX_RULES_VERSION
+
+PROMPT_VERSION = "reconcile-prompt-v2"
+POLICY_VERSION = "kz-policies-v2.0"
 
 _MONEY_QUANT = Decimal("0.01")
 _MONEY_TOL = Decimal("0.05")
@@ -46,6 +50,15 @@ _ABSTENTION_CONFIDENCE_THRESHOLD = 0.70
 _RATE_MATCH_THRESHOLD = 0.42
 _SCOPE_MATCH_THRESHOLD = 0.35
 _POLICY_ID_CODE_RE = re.compile(r"^POL-\d{3}$", re.IGNORECASE)
+
+
+def derive_contract_key(terms: ContractTerms | None, contract_sha256: str) -> str:
+    """Derive a stable per-contract key for audit grouping and cumulative ledger locking."""
+    if terms is not None and terms.contract_number.strip():
+        vendor = (terms.vendor_bin or "unknown").strip()
+        num = re.sub(r"\s+", "", terms.contract_number.strip()).upper()
+        return f"{vendor}:{num}"
+    return f"sha:{contract_sha256[:16]}"
 
 
 def _quant_money(value: Decimal) -> Decimal:
@@ -518,6 +531,7 @@ async def run_reconciliation_pipeline(
 
     return ReconciliationReport(
         reconciliation_id=reconciliation_id,
+        contract_number=terms.contract_number,
         contract_filename=contract_filename,
         invoice_filename=invoice_filename,
         contract_sha256=contract_sha,
@@ -534,6 +548,9 @@ async def run_reconciliation_pipeline(
         injection_detected=False,
         provider=llm_res.provider,
         model=llm_res.model,
+        prompt_version=PROMPT_VERSION,
+        policy_version=POLICY_VERSION,
+        tax_rules_version=TAX_RULES_VERSION,
         latency_ms=round((time.perf_counter() - started) * 1000.0, 2),
         estimated_cost_usd=llm_res.estimated_cost_usd,
     )

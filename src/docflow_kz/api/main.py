@@ -6,16 +6,18 @@ from datetime import UTC, datetime
 
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse
-from sqlalchemy import desc, select
+from sqlalchemy import desc, func, select, update
 from sqlalchemy.exc import IntegrityError
 
 from docflow_kz.agent.graph import get_checkpoint_state, run_document_pipeline
-from docflow_kz.agent.reconcile import run_reconciliation_pipeline
+from docflow_kz.agent.reconcile import derive_contract_key, run_reconciliation_pipeline
 from docflow_kz.api.ui import REVIEWER_UI_HTML
 from docflow_kz.config import settings
 from docflow_kz.db.models import (
     DecisionEventRow,
     DocumentAuditRow,
+    ReconciliationDecisionEventRow,
+    ReconciliationRunRow,
     dispose_engine,
     get_session_factory,
 )
@@ -26,10 +28,13 @@ from docflow_kz.schemas import (
     DocumentAuditRecord,
     DocumentStatus,
     Finding,
+    ReconciliationDecisionEventRecord,
+    ReconciliationDecisionRequest,
     ReconciliationReport,
     Severity,
 )
 from docflow_kz.security.auth import authenticate_headers, resolve_auth_config
+from docflow_kz.tax import resolve_turnover_date
 
 _MAX_LIST_LIMIT = 50
 _UPLOAD_CHUNK_BYTES = 65_536
@@ -38,6 +43,10 @@ _FINAL_STATUSES = {DocumentStatus.APPROVED, DocumentStatus.REJECTED}
 
 def _row_to_record(row: DocumentAuditRow) -> DocumentAuditRecord:
     return DocumentAuditRecord.model_validate_json(row.payload_json)
+
+
+def _row_to_reconciliation(row: ReconciliationRunRow) -> ReconciliationReport:
+    return ReconciliationReport.model_validate_json(row.payload_json)
 
 
 async def _read_upload_with_limit(file: UploadFile, max_bytes: int) -> bytes:
@@ -212,7 +221,7 @@ def create_app(
                 detail="Both contract and invoice PDF files must be non-empty.",
             )
 
-        return await run_reconciliation_pipeline(
+        report = await run_reconciliation_pipeline(
             contract_bytes=contract_bytes,
             contract_filename=contract.filename or "contract.pdf",
             invoice_bytes=invoice_bytes,
@@ -220,6 +229,233 @@ def create_app(
             db_url=active_db_url,
             provider=active_provider,
         )
+
+        contract_key = derive_contract_key(report.contract_terms, report.contract_sha256)
+        turnover_iso: str | None = None
+        billed_total_str = "0.00"
+        vendor_bin = ""
+        invoice_doc_num = ""
+        if report.parsed_invoice is not None:
+            t_dt, _ = resolve_turnover_date(report.parsed_invoice)
+            turnover_iso = t_dt.isoformat() if t_dt is not None else None
+            billed_total_str = str(report.parsed_invoice.stated_grand_total)
+            vendor_bin = report.parsed_invoice.vendor_bin
+            invoice_doc_num = report.parsed_invoice.doc_number
+        if not vendor_bin and report.contract_terms is not None:
+            vendor_bin = report.contract_terms.vendor_bin
+
+        session_factory = application.state.session_factory
+        async with session_factory() as session:
+            row = ReconciliationRunRow(
+                reconciliation_id=report.reconciliation_id,
+                contract_key=contract_key,
+                contract_number=report.contract_number,
+                contract_filename=report.contract_filename,
+                invoice_filename=report.invoice_filename,
+                addendum_filename=report.addendum_filename,
+                contract_sha256=report.contract_sha256,
+                invoice_sha256=report.invoice_sha256,
+                vendor_bin=vendor_bin,
+                invoice_doc_number=invoice_doc_num,
+                billed_grand_total=billed_total_str,
+                turnover_date=turnover_iso,
+                status=report.status.value,
+                recommended_action=report.recommended_action,
+                abstained=report.abstained,
+                is_finalized=report.is_finalized,
+                version=1,
+                provider=report.provider,
+                model=report.model,
+                prompt_version=report.prompt_version,
+                policy_version=report.policy_version,
+                tax_rules_version=report.tax_rules_version,
+                payload_json=report.model_dump_json(),
+                created_at=report.created_at,
+            )
+            session.add(row)
+            await session.commit()
+
+        return report
+
+    @application.get(
+        "/reconciliations",
+        response_model=list[ReconciliationReport],
+        dependencies=[Depends(_require_auth)],
+    )
+    async def list_reconciliations(
+        contract_number: str | None = None,
+    ) -> list[ReconciliationReport]:
+        session_factory = application.state.session_factory
+        async with session_factory() as session:
+            stmt = select(ReconciliationRunRow)
+            if contract_number:
+                stmt = stmt.where(ReconciliationRunRow.contract_number == contract_number.strip())
+            stmt = stmt.order_by(desc(ReconciliationRunRow.created_at)).limit(_MAX_LIST_LIMIT)
+            rows = (await session.execute(stmt)).scalars().all()
+        return [_row_to_reconciliation(row) for row in rows]
+
+    @application.get(
+        "/reconciliations/{reconciliation_id}",
+        response_model=ReconciliationReport,
+        dependencies=[Depends(_require_auth)],
+    )
+    async def get_reconciliation(reconciliation_id: str) -> ReconciliationReport:
+        session_factory = application.state.session_factory
+        async with session_factory() as session:
+            row = await session.get(ReconciliationRunRow, reconciliation_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Reconciliation run not found.")
+        return _row_to_reconciliation(row)
+
+    @application.get(
+        "/reconciliations/{reconciliation_id}/decisions",
+        response_model=list[ReconciliationDecisionEventRecord],
+        dependencies=[Depends(_require_auth)],
+    )
+    async def list_reconciliation_decisions(
+        reconciliation_id: str,
+    ) -> list[ReconciliationDecisionEventRecord]:
+        session_factory = application.state.session_factory
+        async with session_factory() as session:
+            run_row = await session.get(ReconciliationRunRow, reconciliation_id)
+            if run_row is None:
+                raise HTTPException(status_code=404, detail="Reconciliation run not found.")
+            stmt = (
+                select(ReconciliationDecisionEventRow)
+                .where(ReconciliationDecisionEventRow.reconciliation_id == reconciliation_id)
+                .order_by(ReconciliationDecisionEventRow.sequence_no.asc())
+            )
+            events = list((await session.execute(stmt)).scalars().all())
+        return [
+            ReconciliationDecisionEventRecord(
+                id=ev.id,
+                reconciliation_id=ev.reconciliation_id,
+                sequence_no=ev.sequence_no,
+                event_type=ev.event_type,
+                is_final=ev.is_final,
+                reviewer=ev.reviewer,
+                note=ev.note,
+                previous_status=ev.previous_status,
+                new_status=ev.new_status,
+                timestamp=ev.timestamp,
+            )
+            for ev in events
+        ]
+
+    @application.post(
+        "/reconciliations/{reconciliation_id}/decide",
+        response_model=ReconciliationReport,
+    )
+    async def decide_reconciliation(
+        reconciliation_id: str,
+        payload: ReconciliationDecisionRequest,
+        reviewer: str = Depends(_require_auth),  # noqa: B008
+    ) -> ReconciliationReport:
+        session_factory = application.state.session_factory
+        async with session_factory() as session:
+            row = await session.get(ReconciliationRunRow, reconciliation_id)
+            if row is None:
+                raise HTTPException(status_code=404, detail="Reconciliation run not found.")
+
+            report = _row_to_reconciliation(row)
+            if row.is_finalized or report.status in _FINAL_STATUSES:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"Reconciliation already finalized ('{report.status.value}'); "
+                        "audit history is append-only."
+                    ),
+                )
+
+            if payload.decision == "approve" and report.status in {
+                DocumentStatus.BLOCKED_SECURITY,
+                DocumentStatus.FAILED_CLOSED,
+            }:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"Cannot approve reconciliation in '{report.status.value}' state "
+                        "(fail-closed policy)."
+                    ),
+                )
+
+            event_map = {
+                "approve": ("approved", True, DocumentStatus.APPROVED),
+                "reject": ("rejected", True, DocumentStatus.REJECTED),
+                "escalate": ("escalated", False, DocumentStatus.PENDING_REVIEW),
+                "comment": ("comment", False, report.status),
+            }
+            event_type, is_final, new_status = event_map[payload.decision]
+            previous_status = report.status.value
+            full_note = f"[{reviewer}] {payload.note}".strip()
+            updated = report.model_copy(
+                update={
+                    "status": new_status,
+                    "is_finalized": is_final,
+                    "reviewer_note": full_note,
+                }
+            )
+
+            max_seq = (
+                await session.execute(
+                    select(func.coalesce(func.max(ReconciliationDecisionEventRow.sequence_no), 0))
+                    .where(ReconciliationDecisionEventRow.reconciliation_id == reconciliation_id)
+                )
+            ).scalar_one()
+            next_seq = int(max_seq) + 1
+
+            # Atomic optimistic CAS guards against concurrent finalization or lost updates.
+            cas_stmt = (
+                update(ReconciliationRunRow)
+                .where(
+                    ReconciliationRunRow.reconciliation_id == reconciliation_id,
+                    ReconciliationRunRow.version == row.version,
+                    ReconciliationRunRow.is_finalized.is_(False),
+                )
+                .values(
+                    status=new_status.value,
+                    is_finalized=is_final,
+                    version=row.version + 1,
+                    payload_json=updated.model_dump_json(),
+                )
+            )
+            cas_res = await session.execute(cas_stmt)
+            if cas_res.rowcount != 1:
+                await session.rollback()
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "Reconciliation was concurrently updated or finalized; "
+                        "audit history is append-only."
+                    ),
+                )
+
+            session.add(
+                ReconciliationDecisionEventRow(
+                    reconciliation_id=reconciliation_id,
+                    sequence_no=next_seq,
+                    event_type=event_type,
+                    is_final=is_final,
+                    reviewer=reviewer,
+                    note=payload.note,
+                    previous_status=previous_status,
+                    new_status=new_status.value,
+                    timestamp=datetime.now(UTC),
+                )
+            )
+            try:
+                await session.commit()
+            except IntegrityError as exc:
+                await session.rollback()
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "Concurrent reconciliation decision event conflict; "
+                        "audit history is append-only."
+                    ),
+                ) from exc
+
+        return updated
 
     @application.get(
         "/documents",

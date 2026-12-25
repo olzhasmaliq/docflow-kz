@@ -235,12 +235,17 @@ class ReconciliationDiscrepancy(BaseModel):
     contract_citation: Citation | None = None
     invoice_citation: Citation | None = None
     policy_id: str | None = None
+    rule_id: str | None = None
+    legal_ref: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class ReconciliationReport(BaseModel):
     reconciliation_id: str
+    contract_number: str = ""
     contract_filename: str
     invoice_filename: str
+    addendum_filename: str | None = None
     contract_sha256: str
     invoice_sha256: str
     status: DocumentStatus
@@ -248,6 +253,8 @@ class ReconciliationReport(BaseModel):
     overall_confidence: float = Field(ge=0.0, le=1.0)
     abstained: bool = False
     abstention_reason: str | None = None
+    is_finalized: bool = False
+    reviewer_note: str | None = None
     contract_terms: ContractTerms | None = None
     parsed_invoice: ParsedInvoice | None = None
     discrepancies: list[ReconciliationDiscrepancy] = Field(default_factory=list)
@@ -255,6 +262,27 @@ class ReconciliationReport(BaseModel):
     injection_detected: bool = False
     provider: str = "mock"
     model: str = "deterministic-reconcile-v1"
+    prompt_version: str = "reconcile-prompt-v2"
+    policy_version: str = "kz-policies-v2.0"
+    tax_rules_version: str = "kz-tax-2026.1"
     latency_ms: float = 0.0
     estimated_cost_usd: float = 0.0
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+class ReconciliationDecisionRequest(BaseModel):
+    decision: Literal["approve", "reject", "escalate", "comment"]
+    note: str = ""
+
+
+class ReconciliationDecisionEventRecord(BaseModel):
+    id: int
+    reconciliation_id: str
+    sequence_no: int
+    event_type: Literal["comment", "escalated", "approved", "rejected"]
+    is_final: bool
+    reviewer: str
+    note: str = ""
+    previous_status: str
+    new_status: str
+    timestamp: datetime

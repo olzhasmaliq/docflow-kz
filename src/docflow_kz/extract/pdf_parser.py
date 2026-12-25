@@ -21,7 +21,7 @@ from docflow_kz.schemas import (
 )
 
 _DOC_NUMBER_RE = re.compile(
-    r"(?i)(?:№\s*([A-ZА-ЯЁ0-9][A-ZА-ЯЁ0-9\-/]*)|(?:номер|number)\s*:\s*([A-ZА-ЯЁ0-9\-/]+))"
+    r"(?i)(?:(?:№|#)\s*([A-ZА-ЯЁ0-9][A-ZА-ЯЁ0-9\-/]*)|(?:номер|number)\s*:\s*([A-ZА-ЯЁ0-9\-/]+))"
 )
 _ACT_SIGNING_DATE_RE = re.compile(
     r"(?i)(?:дата\s+подписания(?:\s+авр)?|қол\s+қою\s+күні|(?:act\s+)?signing\s+date)"
