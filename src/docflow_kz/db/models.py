@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime
 
 from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, LargeBinary, String, Text
@@ -14,6 +15,13 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 _ENGINES: dict[str, AsyncEngine] = {}
 _SESSION_FACTORIES: dict[str, async_sessionmaker[AsyncSession]] = {}
 _SEEDED_URLS: set[str] = set()
+_DISPOSE_HOOKS: list[Callable[[str | None], None]] = []
+
+
+def register_dispose_hook(hook: Callable[[str | None], None]) -> None:
+    """Register a callback invoked with db_url (or None for all) when engines are disposed."""
+    if hook not in _DISPOSE_HOOKS:
+        _DISPOSE_HOOKS.append(hook)
 
 
 def _utc_now() -> datetime:
@@ -158,6 +166,8 @@ async def dispose_engine(db_url: str) -> None:
     """Dispose and evict the cached AsyncEngine and session factory for db_url."""
     _SESSION_FACTORIES.pop(db_url, None)
     _SEEDED_URLS.discard(db_url)
+    for hook in _DISPOSE_HOOKS:
+        hook(db_url)
     engine = _ENGINES.pop(db_url, None)
     if engine is not None:
         await engine.dispose()
@@ -168,6 +178,8 @@ async def dispose_all_engines() -> None:
     urls = list(_ENGINES.keys())
     _SESSION_FACTORIES.clear()
     _SEEDED_URLS.clear()
+    for hook in _DISPOSE_HOOKS:
+        hook(None)
     for url in urls:
         engine = _ENGINES.pop(url, None)
         if engine is not None:

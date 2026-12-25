@@ -12,6 +12,7 @@ from langgraph.graph import END, START, StateGraph
 from docflow_kz.agent.checkpointer import SQLAlchemyCheckpointSaver
 from docflow_kz.agent.llm import LLMFailClosedError, review_redacted_document
 from docflow_kz.config import settings
+from docflow_kz.db.models import register_dispose_hook
 from docflow_kz.db.seed import ensure_database_seeded
 from docflow_kz.extract.pdf_parser import (
     extract_pdf_bytes,
@@ -531,6 +532,9 @@ def _finalize_node(state: PipelineState) -> dict[str, Any]:
     }
 
 
+_COMPILED_GRAPHS: dict[str, Any] = {}
+
+
 def _build_graph(db_url: str) -> Any:
     workflow = StateGraph(PipelineState)
     workflow.add_node("extract_node", _extract_node)
@@ -562,6 +566,26 @@ def _build_graph(db_url: str) -> Any:
     return workflow.compile(checkpointer=SQLAlchemyCheckpointSaver(db_url))
 
 
+def get_compiled_graph(db_url: str) -> Any:
+    """Return a cached compiled LangGraph instance for db_url."""
+    graph = _COMPILED_GRAPHS.get(db_url)
+    if graph is None:
+        graph = _build_graph(db_url)
+        _COMPILED_GRAPHS[db_url] = graph
+    return graph
+
+
+def evict_compiled_graph(db_url: str | None = None) -> None:
+    """Evict a cached compiled LangGraph for db_url (or clear all when db_url is None)."""
+    if db_url is None:
+        _COMPILED_GRAPHS.clear()
+    else:
+        _COMPILED_GRAPHS.pop(db_url, None)
+
+
+register_dispose_hook(evict_compiled_graph)
+
+
 async def get_checkpoint_state(
     document_id: str,
     db_url: str | None = None,
@@ -569,7 +593,7 @@ async def get_checkpoint_state(
     """Return persisted DB-backed LangGraph checkpoint summary for a document thread."""
     active_db_url = db_url or settings.database_url
     await ensure_database_seeded(active_db_url)
-    graph = _build_graph(active_db_url)
+    graph = get_compiled_graph(active_db_url)
     snapshot = await graph.aget_state({"configurable": {"thread_id": document_id}})
     if not snapshot or not snapshot.values:
         return None
@@ -622,7 +646,7 @@ async def run_document_pipeline(
         "started_at": started,
     }
 
-    graph = _build_graph(active_db_url)
+    graph = get_compiled_graph(active_db_url)
     _TRANSIENT_PDF_BYTES[doc_id] = pdf_bytes
     try:
         final_state = await graph.ainvoke(

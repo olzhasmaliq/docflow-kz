@@ -26,6 +26,7 @@ from docflow_kz.db.models import (
 )
 from docflow_kz.db.seed import seed_database
 from docflow_kz.mcp_server.server import (
+    create_mcp_http_app,
     lookup_vendor_bin,
     mcp,
     search_policy_clauses,
@@ -1033,3 +1034,88 @@ async def test_duplicate_pdf_reupload_flags_duplicate_document_and_recommends_re
         assert len(dup_findings) == 1
         assert dup_findings[0]["severity"] == "critical"
         assert first_body["document_id"] in dup_findings[0]["message"]
+
+
+@pytest.mark.asyncio
+async def test_pdf_exceeding_max_pdf_pages_fails_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'page_cap.db'}"
+    await seed_database(db_url)
+    monkeypatch.setattr(settings, "max_pdf_pages", 3)
+
+    pdf = FPDF()
+    for page_num in range(1, 5):
+        pdf.add_page()
+        pdf.set_font("Helvetica", size=11)
+        pdf.cell(0, 7, f"Page {page_num}", new_x="LMARGIN", new_y="NEXT")
+    pdf_bytes = bytes(pdf.output())
+
+    rec = await run_document_pipeline(
+        pdf_bytes, "too_many_pages.pdf", db_url=db_url, provider="mock"
+    )
+    assert rec.status == DocumentStatus.FAILED_CLOSED
+    assert rec.recommended_action == "reject"
+    assert any(f.code == "PDF_EXTRACT_ERROR" for f in rec.findings)
+
+
+@pytest.mark.asyncio
+async def test_compiled_graph_is_cached_per_db_url_and_evicted_on_dispose(tmp_path: Path):
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'graph_cache.db'}"
+    await seed_database(db_url)
+
+    g1 = agent_graph.get_compiled_graph(db_url)
+    g2 = agent_graph.get_compiled_graph(db_url)
+    assert g1 is g2
+    assert db_url in agent_graph._COMPILED_GRAPHS
+
+    await db_models.dispose_engine(db_url)
+    assert db_url not in agent_graph._COMPILED_GRAPHS
+
+
+@pytest.mark.asyncio
+async def test_fastmcp_http_app_enforces_bearer_auth_while_keeping_health_open():
+    http_app = create_mcp_http_app(
+        transport="streamable-http",
+        api_auth_token="mcp-secret-token",
+        dev_mode=False,
+    )
+    async with http_app.router.lifespan_context(http_app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=http_app), base_url="http://mcp-test"
+        ) as client:
+            health = await client.get("/health")
+            assert health.status_code == 200
+            assert health.json() == {"status": "ok", "service": "docflow-kz-mcp"}
+
+            no_auth = await client.post(
+                "/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"}
+            )
+            assert no_auth.status_code == 401
+
+            bad_auth = await client.post(
+                "/mcp",
+                headers={"Authorization": "Bearer wrong-token"},
+                json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            )
+            assert bad_auth.status_code == 403
+
+            ok_auth = await client.post(
+                "/mcp",
+                headers={
+                    "Authorization": "Bearer mcp-secret-token",
+                    "Accept": "application/json, text/event-stream",
+                },
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {},
+                        "clientInfo": {"name": "pytest", "version": "1.0"},
+                    },
+                },
+            )
+            assert ok_auth.status_code == 200

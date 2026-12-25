@@ -1,8 +1,5 @@
 from __future__ import annotations
 
-import hashlib
-import hmac
-import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -30,6 +27,7 @@ from docflow_kz.schemas import (
     Finding,
     Severity,
 )
+from docflow_kz.security.auth import authenticate_headers, resolve_auth_config
 
 _MAX_LIST_LIMIT = 50
 _UPLOAD_CHUNK_BYTES = 65_536
@@ -38,54 +36,6 @@ _FINAL_STATUSES = {DocumentStatus.APPROVED, DocumentStatus.REJECTED}
 
 def _row_to_record(row: DocumentAuditRow) -> DocumentAuditRecord:
     return DocumentAuditRecord.model_validate_json(row.payload_json)
-
-
-def _token_reviewer_label(token: str) -> str:
-    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()[:12]
-    return f"token:{digest}"
-
-
-def _parse_reviewer_tokens(raw: str) -> dict[str, str]:
-    """Parse API_REVIEWER_TOKENS ('alice:tok1,bob:tok2' or JSON {tok: reviewer}) -> {tok: name}."""
-    cleaned = raw.strip()
-    if not cleaned:
-        return {}
-    if cleaned.startswith("{"):
-        parsed = json.loads(cleaned)
-        if not isinstance(parsed, dict):
-            raise ValueError(
-                "API_REVIEWER_TOKENS JSON must be an object mapping token -> reviewer."
-            )
-        return {
-            str(tok).strip(): str(name).strip()
-            for tok, name in parsed.items()
-            if str(tok).strip() and str(name).strip()
-        }
-    mapping: dict[str, str] = {}
-    for entry in cleaned.split(","):
-        part = entry.strip()
-        if not part or ":" not in part:
-            continue
-        reviewer, _, token = part.partition(":")
-        reviewer = reviewer.strip()
-        token = token.strip()
-        if reviewer and token:
-            mapping[token] = reviewer
-    return mapping
-
-
-def _extract_request_token(request: Request) -> tuple[bool, str]:
-    """Return (credentials_present, token_value) from Authorization Bearer or X-API-Key."""
-    auth_header = request.headers.get("authorization")
-    if auth_header is not None:
-        scheme, _, token = auth_header.strip().partition(" ")
-        if scheme.lower() == "bearer" and token.strip():
-            return True, token.strip()
-        return True, ""
-    api_key = request.headers.get("x-api-key")
-    if api_key is not None:
-        return True, api_key.strip()
-    return False, ""
 
 
 async def _read_upload_with_limit(file: UploadFile, max_bytes: int) -> bytes:
@@ -115,60 +65,31 @@ def create_app(
     active_db_url = db_url or settings.database_url
     active_provider = (provider or settings.llm_provider).strip().lower()
 
-    def _resolve_auth_config() -> tuple[bool, dict[str, str]]:
-        is_dev = dev_mode if dev_mode is not None else settings.docflow_dev_mode
-        token_map: dict[str, str] = {}
-        if reviewer_tokens is not None:
-            for tok, name in reviewer_tokens.items():
-                if tok.strip() and name.strip():
-                    token_map[tok.strip()] = name.strip()
-        else:
-            token_map.update(_parse_reviewer_tokens(settings.api_reviewer_tokens))
-
-        primary = (
-            api_auth_token if api_auth_token is not None else settings.api_auth_token
-        ).strip()
-        if primary and primary not in token_map:
-            token_map[primary] = _token_reviewer_label(primary)
-        return is_dev, token_map
-
     def _require_auth(request: Request) -> str:
         """Authenticate request and return server-derived reviewer identity."""
-        is_dev, token_map = _resolve_auth_config()
-        present, provided = _extract_request_token(request)
-
-        if not token_map:
-            if is_dev:
-                return "dev_reviewer"
+        error_status, value = authenticate_headers(
+            request.headers,
+            api_auth_token=api_auth_token,
+            reviewer_tokens=reviewer_tokens,
+            dev_mode=dev_mode,
+        )
+        if error_status == 401:
             raise HTTPException(
                 status_code=401,
-                detail=(
-                    "Authentication required. Configure API_AUTH_TOKEN or explicitly "
-                    "enable DOCFLOW_DEV_MODE=1."
-                ),
+                detail=value,
                 headers={"WWW-Authenticate": "Bearer"},
             )
-
-        if not present:
-            raise HTTPException(
-                status_code=401,
-                detail=(
-                    "Authentication required. Provide Authorization: Bearer <token> "
-                    "or X-API-Key."
-                ),
-                headers={"WWW-Authenticate": "Bearer"},
-            )
-
-        if provided:
-            for expected_token, reviewer_id in token_map.items():
-                if hmac.compare_digest(provided, expected_token):
-                    return reviewer_id
-
-        raise HTTPException(status_code=403, detail="Invalid API authentication token.")
+        if error_status is not None:
+            raise HTTPException(status_code=error_status, detail=value)
+        return value
 
     @asynccontextmanager
     async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
-        is_dev, token_map = _resolve_auth_config()
+        is_dev, token_map = resolve_auth_config(
+            api_auth_token=api_auth_token,
+            reviewer_tokens=reviewer_tokens,
+            dev_mode=dev_mode,
+        )
         if not token_map and not is_dev:
             raise RuntimeError(
                 "Refusing to start without authentication: set API_AUTH_TOKEN "

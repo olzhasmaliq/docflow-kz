@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pdfplumber
 
+from docflow_kz.config import settings
 from docflow_kz.schemas import (
     Citation,
     ExtractedDocument,
@@ -193,13 +194,23 @@ def _detect_hidden_page_text(page: object, page_idx: int) -> list[HiddenTextFind
     return findings
 
 
-def extract_pdf_bytes(data: bytes, filename: str = "document.pdf") -> ExtractedDocument:
+def extract_pdf_bytes(
+    data: bytes,
+    filename: str = "document.pdf",
+    *,
+    max_pages: int | None = None,
+) -> ExtractedDocument:
     """Extract per-page lines, tables, hidden-text anomalies, and full text from raw PDF bytes."""
     sha256 = hashlib.sha256(data).hexdigest()
+    page_limit = max_pages if max_pages is not None else settings.max_pdf_pages
     pages: list[ExtractedPage] = []
     hidden_findings: list[HiddenTextFinding] = []
 
     with pdfplumber.open(io.BytesIO(data)) as pdf:
+        if len(pdf.pages) > page_limit:
+            raise ValueError(
+                f"PDF page count ({len(pdf.pages)}) exceeds max_pdf_pages ({page_limit})."
+            )
         for page_idx, page in enumerate(pdf.pages, start=1):
             raw_text = page.extract_text() or ""
             lines = [line.strip() for line in raw_text.splitlines() if line.strip()]

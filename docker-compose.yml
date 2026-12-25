@@ -48,11 +48,14 @@ services:
       - .env.example
     environment:
       DATABASE_URL: postgresql+asyncpg://docflow:docflow@db:5432/docflow
+      API_AUTH_TOKEN: ${API_AUTH_TOKEN:-}
+      API_REVIEWER_TOKENS: ${API_REVIEWER_TOKENS:-}
+      DOCFLOW_DEV_MODE: ${DOCFLOW_DEV_MODE:-1}
       MCP_TRANSPORT: streamable-http
       MCP_HOST: 0.0.0.0
       MCP_PORT: "8001"
     ports:
-      - "8001:8001"
+      - "127.0.0.1:8001:8001"
     depends_on:
       db:
         condition: service_healthy

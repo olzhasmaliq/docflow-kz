@@ -11,8 +11,10 @@ from decimal import ROUND_HALF_UP, Decimal
 from fastmcp import FastMCP
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from starlette.middleware import Middleware
+from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 
 from docflow_kz.config import settings
 from docflow_kz.db.models import PolicyClauseRow, VendorRow, get_session_factory
@@ -24,6 +26,7 @@ from docflow_kz.schemas import (
     Severity,
     VendorLookupResult,
 )
+from docflow_kz.security.auth import authenticate_headers, resolve_auth_config
 
 MONEY_QUANT = Decimal("0.01")
 MATH_TOLERANCE = Decimal("0.05")
@@ -316,7 +319,61 @@ async def tool_search_policy_clauses(query: str, top_k: int = 3) -> list[dict[st
     return await search_policy_clauses(query=query, top_k=top_k, db_url=_ACTIVE_MCP_DB_URL.get())
 
 
+class _MCPAuthMiddleware(BaseHTTPMiddleware):
+    """Enforce Bearer / X-API-Key auth on networked FastMCP HTTP/SSE endpoints."""
+
+    def __init__(
+        self,
+        app,
+        *,
+        api_auth_token: str | None = None,
+        reviewer_tokens: dict[str, str] | None = None,
+        dev_mode: bool | None = None,
+    ) -> None:
+        super().__init__(app)
+        self._api_auth_token = api_auth_token
+        self._reviewer_tokens = reviewer_tokens
+        self._dev_mode = dev_mode
+
+    async def dispatch(self, request: Request, call_next) -> Response:
+        if request.url.path == "/health" and request.method == "GET":
+            return await call_next(request)
+        error_status, detail = authenticate_headers(
+            request.headers,
+            api_auth_token=self._api_auth_token,
+            reviewer_tokens=self._reviewer_tokens,
+            dev_mode=self._dev_mode,
+        )
+        if error_status is not None:
+            headers = {"WWW-Authenticate": "Bearer"} if error_status == 401 else None
+            return JSONResponse({"detail": detail}, status_code=error_status, headers=headers)
+        return await call_next(request)
+
+
+def create_mcp_http_app(
+    *,
+    transport: str = "streamable-http",
+    api_auth_token: str | None = None,
+    reviewer_tokens: dict[str, str] | None = None,
+    dev_mode: bool | None = None,
+):
+    """Build the FastMCP HTTP/SSE Starlette app with fail-closed auth middleware."""
+    return mcp.http_app(
+        transport=transport,
+        middleware=[
+            Middleware(
+                _MCPAuthMiddleware,
+                api_auth_token=api_auth_token,
+                reviewer_tokens=reviewer_tokens,
+                dev_mode=dev_mode,
+            )
+        ],
+    )
+
+
 def main() -> None:
+    import uvicorn
+
     parser = argparse.ArgumentParser(description="Run the DocFlow-KZ FastMCP tool server.")
     parser.add_argument(
         "--transport",
@@ -338,8 +395,16 @@ def main() -> None:
     args = parser.parse_args()
     if args.transport == "stdio":
         mcp.run(transport="stdio")
-    else:
-        mcp.run(transport=args.transport, host=args.host, port=args.port)
+        return
+
+    is_dev, token_map = resolve_auth_config()
+    if not token_map and not is_dev:
+        raise RuntimeError(
+            "Refusing to start networked FastMCP server without authentication: set "
+            "API_AUTH_TOKEN (or API_REVIEWER_TOKENS), or set DOCFLOW_DEV_MODE=1 explicitly."
+        )
+    http_app = create_mcp_http_app(transport=args.transport)
+    uvicorn.run(http_app, host=args.host, port=args.port)
 
 
 if __name__ == "__main__":
