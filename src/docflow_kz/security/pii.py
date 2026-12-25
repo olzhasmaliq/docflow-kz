@@ -60,6 +60,42 @@ def is_valid_kz_iin(value: str) -> bool:
     return check == nums[11]
 
 
+def _has_valid_card_prefix_and_length(digits: str) -> bool:
+    """Require a known payment card network IIN/BIN prefix and valid card length."""
+    length = len(digits)
+    if not (13 <= length <= 19) or not digits.isdigit():
+        return False
+    p2 = int(digits[:2])
+    p3 = int(digits[:3])
+    p4 = int(digits[:4])
+
+    # Visa: 4 (13, 16, or 19 digits)
+    if digits[0] == "4" and length in (13, 16, 19):
+        return True
+    # Mastercard: 51-55 or 2221-2720 (16 digits)
+    if length == 16 and (51 <= p2 <= 55 or 2221 <= p4 <= 2720):
+        return True
+    # American Express: 34 or 37 (15 digits)
+    if length == 15 and p2 in (34, 37):
+        return True
+    # Discover: 6011, 65, or 644-649 (16 or 19 digits)
+    if length in (16, 19) and (p4 == 6011 or p2 == 65 or 644 <= p3 <= 649):
+        return True
+    # UnionPay: 62 (16-19 digits)
+    if 16 <= length <= 19 and p2 == 62:
+        return True
+    # Mir: 2200-2204 (16-19 digits)
+    if 16 <= length <= 19 and 2200 <= p4 <= 2204:
+        return True
+    # JCB: 3528-3589 (16-19 digits)
+    if 16 <= length <= 19 and 3528 <= p4 <= 3589:
+        return True
+    # Diners Club: 300-305, 36, or 38 (14-16 digits)
+    if 14 <= length <= 16 and (300 <= p3 <= 305 or p2 in (36, 38)):
+        return True
+    return False
+
+
 def _is_luhn_valid(digits: str) -> bool:
     if not (13 <= len(digits) <= 19) or not digits.isdigit():
         return False
@@ -72,6 +108,10 @@ def _is_luhn_valid(digits: str) -> bool:
                 num -= 9
         total += num
     return total % 10 == 0
+
+
+def _is_valid_payment_card(digits: str) -> bool:
+    return _has_valid_card_prefix_and_length(digits) and _is_luhn_valid(digits)
 
 
 def redact_pii(text: str) -> PIIRedactionResult:
@@ -98,7 +138,7 @@ def redact_pii(text: str) -> PIIRedactionResult:
         nonlocal card_count
         raw = match.group(0)
         digits = re.sub(r"[ -]", "", raw)
-        if not _is_luhn_valid(digits):
+        if not _is_valid_payment_card(digits):
             return raw
         card_count += 1
         placeholder = f"[CARD_REDACTED_{card_count}]"

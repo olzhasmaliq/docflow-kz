@@ -141,24 +141,51 @@ class TestRedactPii:
         text = (
             "13-digit Visa: 4000000000006\n"
             "15-digit Amex: 3782 822463 10005\n"
-            "16-digit dashed: 4242-4242-4242-4242\n"
-            "19-digit card: 4000 0000 0000 0000 006\n"
+            "16-digit Visa dashed: 4242-4242-4242-4242\n"
+            "16-digit Mastercard 55: 5555 5555 5555 4444\n"
+            "16-digit Mastercard 2221: 2221 0000 0000 0009\n"
+            "16-digit Mir: 2200 7000 0000 0009\n"
+            "16-digit UnionPay: 6200 0000 0000 0005\n"
+            "19-digit Visa: 4000 0000 0000 0000 006\n"
             "Non-Luhn 15-digit ref: 3782 822463 10006\n"
         )
         result = redact_pii(text)
 
-        assert "4000000000006" not in result.redacted_text
-        assert "3782 822463 10005" not in result.redacted_text
-        assert "4242-4242-4242-4242" not in result.redacted_text
-        assert "4000 0000 0000 0000 006" not in result.redacted_text
+        for card in (
+            "4000000000006",
+            "3782 822463 10005",
+            "4242-4242-4242-4242",
+            "5555 5555 5555 4444",
+            "2221 0000 0000 0009",
+            "2200 7000 0000 0009",
+            "6200 0000 0000 0005",
+            "4000 0000 0000 0000 006",
+        ):
+            assert card not in result.redacted_text
         assert "3782 822463 10006" in result.redacted_text
-        assert [m.entity_type for m in result.matches] == [
-            "CARD_PAN",
-            "CARD_PAN",
-            "CARD_PAN",
-            "CARD_PAN",
-        ]
-        assert result.masked_count == 4
+        assert all(m.entity_type == "CARD_PAN" for m in result.matches)
+        assert result.masked_count == 8
+
+    def test_ignores_luhn_valid_non_card_reference_numbers(self) -> None:
+        # All numbers below pass Luhn mod-10, but are KZ invoice/ESF/reference IDs (not card IINs)
+        text = (
+            "Waybill ref (14d, prefix 1): 10000000000008\n"
+            "Contract ref (16d, prefix 7): 7000 0000 0000 0005\n"
+            "Bank ref (17d, prefix 8): 80000000000000002\n"
+            "ESF reg (18d, prefix 9): 9000-0000-0000-0000-01\n"
+            "Wrong-length Visa-prefix ref (14d): 40000000000002\n"
+        )
+        result = redact_pii(text)
+
+        for ref in (
+            "10000000000008",
+            "7000 0000 0000 0005",
+            "80000000000000002",
+            "9000-0000-0000-0000-01",
+            "40000000000002",
+        ):
+            assert ref in result.redacted_text
+        assert result.masked_count == 0
 
 
 class TestPromptInjectionScanner:
