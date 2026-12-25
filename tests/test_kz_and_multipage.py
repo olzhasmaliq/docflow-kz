@@ -142,3 +142,38 @@ async def test_concurrent_api_ingests_succeed_cleanly(tmp_path: Path):
         listed = await client.get("/documents")
         assert listed.status_code == 200
         assert len(listed.json()) == 5
+
+
+@pytest.mark.asyncio
+async def test_kz_non_vat_bez_nds_invoice_passes_math_and_recommends_approve(tmp_path: Path):
+    if not any(p.exists() for p in _FONT_CANDIDATES):
+        pytest.skip("Unicode TTF font required for Cyrillic PDF rendering")
+
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'bez_nds.db'}"
+    await seed_database(db_url)
+
+    pdf_bytes = _make_pdf(
+        [
+            [
+                "СЧЕТ НА ОПЛАТУ № IP-2026-01",
+                "Дата: 2026-12-25",
+                "Исполнитель: ТОО «СтепьТех Сервис»",
+                "БИН: 240140000101",
+                "Заказчик: ТОО «Синтетик Заказчик Тест»",
+                "1. Консультационные услуги ИП | qty=2 | price=125000.00 | total=250000.00",
+                "Итого без НДС: 250000.00",
+                "НДС: Без НДС (не является плательщиком НДС)",
+                "Всего к оплате: 250000.00",
+            ]
+        ]
+    )
+
+    rec = await run_document_pipeline(pdf_bytes, "ip_bez_nds.pdf", db_url=db_url, provider="mock")
+    assert rec.status == DocumentStatus.PENDING_REVIEW
+    assert rec.recommended_action == "approve"
+    assert rec.parsed is not None
+    assert rec.parsed.stated_vat_rate == 0
+    assert rec.parsed.stated_vat_amount == 0
+    assert rec.math_check is not None and rec.math_check.passed is True
+    assert rec.math_check.computed_vat == 0
+    assert rec.math_check.computed_grand_total == 250000

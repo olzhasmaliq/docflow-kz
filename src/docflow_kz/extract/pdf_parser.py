@@ -36,14 +36,18 @@ _PIPE_ITEM_RE = re.compile(
     r"^\s*\d+\s*\|\s*(.+?)\s*\|\s*([\d.,]+)\s*\|\s*([\d., ]+)\s*\|\s*([\d., ]+)\s*$"
 )
 _SUBTOTAL_RE = re.compile(
-    r"(?i)^(?:итого без ндс|ққс-сыз жиыны|subtotal)(?:\s*:\s*|\s+)([\d\s\u00a0.,]+)"
+    r"(?i)^(?:итого без ндс|ққс-сыз жиыны|subtotal)(?:\s*:\s*|\s+)(\d[\d\s\u00a0.,]*)"
 )
 _VAT_RE = re.compile(
-    r"(?i)^(?:ндс|ққс|vat)(?:\s*\(\s*([\d.,]+)\s*%\s*\))?(?:\s*:\s*|\s+)([\d\s\u00a0.,]+)"
+    r"(?i)^(?:ндс|ққс|vat)(?:\s*\(\s*([\d.,]+)\s*%\s*\))?(?:\s*:\s*|\s+)(\d[\d\s\u00a0.,]*)"
 )
 _GRAND_TOTAL_RE = re.compile(
-    r"(?i)^(?:всего к оплате|барлығы төлеуге|жалпы сомасы|grand total)"
-    r"(?:\s*:\s*|\s+)([\d\s\u00a0.,]+)"
+    r"(?i)^(?:всего к оплате|итого к оплате|барлығы төлеуге|жалпы сомасы|grand total)"
+    r"(?:\s*\([^)]*\))?(?:\s*:\s*|\s+)(\d[\d\s\u00a0.,]*)"
+)
+_VAT_EXEMPT_RE = re.compile(
+    r"(?i)\b(?:без\s+ндс|ндс\s+не\s+облагается|ққс-сыз|ққс\s+салынбайды|"
+    r"vat\s+exempt|without\s+vat)\b"
 )
 _CLAUSE_RE = re.compile(r"(?i)^(?:условие|шарт|clause|примечание|ескерту|note)\s*:\s*(.+)$")
 
@@ -369,6 +373,7 @@ def parse_structured_invoice(doc: ExtractedDocument) -> ParsedInvoice:
     stated_vat_rate: Decimal | None = None
     stated_vat_amount = Decimal("0")
     stated_grand_total = Decimal("0")
+    vat_exempt_detected = False
     raw_clauses: list[str] = []
 
     for page in doc.pages:
@@ -424,13 +429,24 @@ def parse_structured_invoice(doc: ExtractedDocument) -> ParsedInvoice:
 
             if m := _GRAND_TOTAL_RE.match(line):
                 stated_grand_total = _to_decimal(m.group(1))
+                if _VAT_EXEMPT_RE.search(line):
+                    vat_exempt_detected = True
                 continue
+
+            if _VAT_EXEMPT_RE.search(line):
+                vat_exempt_detected = True
 
             if m := _CLAUSE_RE.match(line):
                 raw_clauses.append(m.group(1).strip())
 
     if not line_items:
         line_items = _extract_items_from_tables(doc)
+
+    if vat_exempt_detected and stated_vat_rate is None and stated_vat_amount == Decimal("0"):
+        stated_vat_rate = Decimal("0")
+        stated_vat_amount = Decimal("0")
+        if stated_subtotal == Decimal("0") and stated_grand_total > Decimal("0"):
+            stated_subtotal = stated_grand_total
 
     return ParsedInvoice(
         doc_type=doc_type,

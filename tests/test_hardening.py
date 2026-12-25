@@ -998,3 +998,38 @@ async def test_real_llm_structured_risky_clause_resolves_exact_page_line_citatio
     )
     assert legacy.risky_clauses[0].reason == "Penalty risk."
     assert legacy.risky_clauses[0].quote == "5% per day"
+
+
+@pytest.mark.asyncio
+async def test_duplicate_pdf_reupload_flags_duplicate_document_and_recommends_reject(
+    tmp_path: Path,
+):
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'dup_doc.db'}"
+    await seed_database(db_url)
+    app = create_app(db_url=db_url, provider="mock", dev_mode=True)
+    clean_bytes = (FIXTURES_DIR / "clean_01.pdf").read_bytes()
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        first = await client.post(
+            "/documents/ingest",
+            files={"file": ("clean_01.pdf", clean_bytes, "application/pdf")},
+        )
+        assert first.status_code == 200
+        first_body = first.json()
+        assert first_body["recommended_action"] == "approve"
+        assert not any(f["code"] == "DUPLICATE_DOCUMENT" for f in first_body["findings"])
+
+        second = await client.post(
+            "/documents/ingest",
+            files={"file": ("clean_01_copy.pdf", clean_bytes, "application/pdf")},
+        )
+        assert second.status_code == 200
+        second_body = second.json()
+        assert second_body["status"] == DocumentStatus.PENDING_REVIEW.value
+        assert second_body["recommended_action"] == "reject"
+        dup_findings = [f for f in second_body["findings"] if f["code"] == "DUPLICATE_DOCUMENT"]
+        assert len(dup_findings) == 1
+        assert dup_findings[0]["severity"] == "critical"
+        assert first_body["document_id"] in dup_findings[0]["message"]

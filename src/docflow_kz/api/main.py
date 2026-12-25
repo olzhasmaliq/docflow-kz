@@ -27,6 +27,8 @@ from docflow_kz.schemas import (
     DecisionRequest,
     DocumentAuditRecord,
     DocumentStatus,
+    Finding,
+    Severity,
 )
 
 _MAX_LIST_LIMIT = 50
@@ -224,6 +226,35 @@ def create_app(
 
         session_factory = application.state.session_factory
         async with session_factory() as session:
+            prior_row = (
+                await session.execute(
+                    select(DocumentAuditRow)
+                    .where(DocumentAuditRow.sha256 == record.sha256)
+                    .order_by(DocumentAuditRow.created_at.asc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if prior_row is not None:
+                dup_finding = Finding(
+                    code="DUPLICATE_DOCUMENT",
+                    severity=Severity.CRITICAL,
+                    message=(
+                        f"Duplicate document SHA-256 detected: matches prior audit record "
+                        f"'{prior_row.document_id}' (status='{prior_row.status}')."
+                    ),
+                )
+                recommended = (
+                    record.recommended_action
+                    if record.status == DocumentStatus.BLOCKED_SECURITY
+                    else "reject"
+                )
+                record = record.model_copy(
+                    update={
+                        "findings": [*record.findings, dup_finding],
+                        "recommended_action": recommended,
+                    }
+                )
+
             row = DocumentAuditRow(
                 document_id=record.document_id,
                 filename=record.filename,
