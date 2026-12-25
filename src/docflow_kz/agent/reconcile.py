@@ -21,7 +21,7 @@ from docflow_kz.db.models import (
     get_session_factory,
     register_dispose_hook,
 )
-from docflow_kz.db.seed import ensure_database_seeded
+from docflow_kz.db.seed import SYNTHETIC_POLICIES, ensure_database_seeded
 from docflow_kz.extract.pdf_parser import (
     apply_addendum_to_contract,
     extract_pdf_bytes,
@@ -64,8 +64,9 @@ from docflow_kz.tax import (
     resolve_turnover_date,
 )
 
-PROMPT_VERSION = "reconcile-prompt-v2"
-POLICY_VERSION = "kz-policies-v2.0"
+PROMPT_VERSION = "reconcile-prompt-v3"
+POLICY_VERSION = "kz-policies-v2.1"
+_VALID_POLICY_IDS: frozenset[str] = frozenset(p["id"] for p in SYNTHETIC_POLICIES)
 
 _MONEY_QUANT = Decimal("0.01")
 _MONEY_TOL = Decimal("0.05")
@@ -1351,6 +1352,7 @@ async def run_reconciliation_pipeline(
         return report
 
     existing_codes = {d.code for d in discrepancies}
+    abstention_reasons: list[str] = []
     for sem in llm_res.discrepancies:
         code_clean = sem.code.strip().upper()
         if (
@@ -1359,6 +1361,32 @@ async def run_reconciliation_pipeline(
             or code_clean in existing_codes
         ):
             continue
+
+        c_cite = (
+            _find_contract_citation(contract_doc, addendum_doc, sem.contract_quote)
+            if sem.contract_quote
+            else None
+        )
+        i_cite = find_citation(invoice_doc, sem.invoice_quote) if sem.invoice_quote else None
+        pol_clean = (sem.policy_id or "").strip().upper()
+        has_valid_policy = pol_clean in _VALID_POLICY_IDS
+
+        # Strict dual-evidence guard: drop ungrounded absence-as-conflict hallucinations.
+        # High-impact claims with partial/missing evidence trigger safe human abstention.
+        if c_cite is None or i_cite is None or not has_valid_policy:
+            is_high_impact = (
+                sem.severity == "critical"
+                and sem.financial_impact_kzt is not None
+                and sem.financial_impact_kzt > Decimal("0")
+                and (c_cite is not None or i_cite is not None)
+            )
+            if is_high_impact:
+                abstention_reasons.append(
+                    f"LLM finding '{code_clean}' ({sem.financial_impact_kzt} KZT) lacked "
+                    "verified dual page:line citations and valid policy_id."
+                )
+            continue
+
         existing_codes.add(code_clean)
         discrepancies.append(
             ReconciliationDiscrepancy(
@@ -1371,20 +1399,13 @@ async def run_reconciliation_pipeline(
                     else None
                 ),
                 confidence=sem.confidence,
-                contract_citation=(
-                    _find_contract_citation(contract_doc, addendum_doc, sem.contract_quote)
-                    if sem.contract_quote
-                    else None
-                ),
-                invoice_citation=(
-                    find_citation(invoice_doc, sem.invoice_quote) if sem.invoice_quote else None
-                ),
-                policy_id=sem.policy_id,
+                contract_citation=c_cite,
+                invoice_citation=i_cite,
+                policy_id=pol_clean,
             )
         )
 
     # 6. Confidence & abstention assessment
-    abstention_reasons: list[str] = []
     confidence = llm_res.overall_confidence
 
     if not terms.rate_card and terms.max_amount is None:

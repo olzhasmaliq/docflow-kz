@@ -808,3 +808,132 @@ async def test_reconcile_catches_max_qty_unit_mismatch_duplicate_vendor_risk_mat
     assert len(cit) == 1
     assert cit[0].metadata["non_deductible_expense_kzt"] == "1000000.00"
     assert cit[0].metadata["estimated_cit_impact_kzt"] == "200000.00"
+
+
+@pytest.mark.asyncio
+async def test_dual_evidence_guard_filters_ungrounded_llm_hallucinations_and_abstains_on_partial(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'rec_dual_guard.db'}"
+    await seed_database(db_url)
+    monkeypatch.setattr(settings, "llm_api_key", "sk-test-fake")
+
+    contract = _standard_contract_pdf(
+        extra_lines=[
+            "Clause: Payment within 15 banking days after signing AVR.",
+            "Clause: Travel expenses are non-reimbursable under this agreement.",
+        ]
+    )
+    invoice = _make_pdf(
+        [
+            "INVOICE # INV-2026-301",
+            "Act signing date: 2026-06-15",
+            "Vendor: SteppeTech Service LLP",
+            "BIN: 240140000101",
+            "1. Cloud infrastructure audit | qty=1 | price=150000.00 | total=150000.00",
+            "Subtotal: 150000.00",
+            "VAT (16%): 24000.00",
+            "Grand total: 174000.00",
+            "Note: Includes airfare travel reimbursement surcharge.",
+        ]
+    )
+
+    # Case A: LLM emits 1 hallucinated absence-as-conflict + 1 genuine dual-cited conflict
+    fake_json_a = json.dumps(
+        {
+            "discrepancies": [
+                {
+                    "code": "PAYMENT_TERM_CONFLICT",
+                    "severity": "critical",
+                    "explanation": "Invoice does not mention 15 banking days payment term.",
+                    "financial_impact_kzt": None,
+                    "confidence": 0.9,
+                    "contract_quote": "Payment within 15 banking days after signing AVR.",
+                    "invoice_quote": "",
+                    "policy_id": "POL-014",
+                },
+                {
+                    "code": "UNAPPROVED_TRAVEL_FEE",
+                    "severity": "critical",
+                    "explanation": "Invoice bills travel reimbursement prohibited by contract.",
+                    "financial_impact_kzt": None,
+                    "confidence": 0.92,
+                    "contract_quote": "Travel expenses are non-reimbursable under this agreement.",
+                    "invoice_quote": "Includes airfare travel reimbursement surcharge.",
+                    "policy_id": "POL-023",
+                },
+            ],
+            "overall_confidence": 0.92,
+            "abstain": False,
+            "abstention_reason": None,
+            "recommended_action": "reject",
+        }
+    )
+
+    def _make_fake_client(payload_str: str):
+        comp = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=payload_str))],
+            usage=SimpleNamespace(prompt_tokens=200, completion_tokens=80),
+        )
+
+        class _FakeClient:
+            def __init__(self, *args, **kwargs) -> None:
+                self.chat = SimpleNamespace(
+                    completions=SimpleNamespace(create=AsyncMock(return_value=comp))
+                )
+
+        return _FakeClient
+
+    with patch("docflow_kz.agent.llm.AsyncOpenAI", _make_fake_client(fake_json_a)):
+        rep_a = await run_reconciliation_pipeline(
+            contract_bytes=contract,
+            contract_filename="c.pdf",
+            invoice_bytes=invoice,
+            invoice_filename="i_a.pdf",
+            db_url=db_url,
+            provider="openai",
+            persist_run=False,
+        )
+    codes_a = {d.code for d in rep_a.discrepancies}
+    assert "PAYMENT_TERM_CONFLICT" not in codes_a
+    assert "UNAPPROVED_TRAVEL_FEE" in codes_a
+    kept = next(d for d in rep_a.discrepancies if d.code == "UNAPPROVED_TRAVEL_FEE")
+    assert kept.contract_citation is not None and kept.invoice_citation is not None
+
+    # Case B: High-impact LLM finding with financial_impact_kzt > 0 but missing invoice_quote
+    # triggers safe abstention (abstained=True, recommended_action='needs_human')
+    fake_json_b = json.dumps(
+        {
+            "discrepancies": [
+                {
+                    "code": "HIDDEN_PENALTY_CHARGE",
+                    "severity": "critical",
+                    "explanation": "Suspected hidden charge not quoted in invoice.",
+                    "financial_impact_kzt": 50000,
+                    "confidence": 0.88,
+                    "contract_quote": "Travel expenses are non-reimbursable under this agreement.",
+                    "invoice_quote": "Nonexistent quote not in invoice PDF",
+                    "policy_id": "POL-023",
+                }
+            ],
+            "overall_confidence": 0.88,
+            "abstain": False,
+            "abstention_reason": None,
+            "recommended_action": "reject",
+        }
+    )
+    with patch("docflow_kz.agent.llm.AsyncOpenAI", _make_fake_client(fake_json_b)):
+        rep_b = await run_reconciliation_pipeline(
+            contract_bytes=contract,
+            contract_filename="c.pdf",
+            invoice_bytes=invoice,
+            invoice_filename="i_b.pdf",
+            db_url=db_url,
+            provider="openai",
+            persist_run=False,
+        )
+    assert rep_b.abstained is True
+    assert rep_b.recommended_action == "needs_human"
+    assert rep_b.abstention_reason is not None
+    assert "HIDDEN_PENALTY_CHARGE" in rep_b.abstention_reason

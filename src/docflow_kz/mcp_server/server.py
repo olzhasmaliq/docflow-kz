@@ -38,6 +38,106 @@ MONEY_QUANT = Decimal("0.01")
 MATH_TOLERANCE = Decimal("0.05")
 TOKEN_RE = re.compile(r"\w+", flags=re.UNICODE)
 FUSION_K = 60
+MIN_BM25_SCORE = 1.8
+MIN_CHAR3_COSINE = 0.08
+MIN_STANDALONE_COSINE = 0.16
+MIN_SUPPORT_COSINE = 0.05
+
+STOPWORDS: frozenset[str] = frozenset(
+    {
+        # Russian
+        "при",
+        "на",
+        "более",
+        "менее",
+        "для",
+        "или",
+        "по",
+        "от",
+        "до",
+        "без",
+        "из",
+        "за",
+        "под",
+        "над",
+        "что",
+        "как",
+        "чем",
+        "все",
+        "его",
+        "их",
+        "это",
+        "но",
+        "не",
+        "же",
+        "ли",
+        "бы",
+        "так",
+        "уже",
+        "если",
+        "либо",
+        "также",
+        "между",
+        "после",
+        "перед",
+        "через",
+        "только",
+        "может",
+        "быть",
+        # English
+        "the",
+        "and",
+        "for",
+        "with",
+        "from",
+        "that",
+        "this",
+        "more",
+        "than",
+        "are",
+        "was",
+        "were",
+        "has",
+        "have",
+        "had",
+        "not",
+        "but",
+        "can",
+        "may",
+        "will",
+        "shall",
+        "into",
+        "onto",
+        "per",
+        "any",
+        "all",
+        "under",
+        "only",
+        "what",
+        "when",
+        "where",
+        # Kazakh
+        "және",
+        "үшін",
+        "бойынша",
+        "мен",
+        "бен",
+        "пен",
+        "туралы",
+        "арқылы",
+        "емес",
+        "бар",
+        "жоқ",
+        "бұл",
+        "сол",
+        "бір",
+        "де",
+        "да",
+        "те",
+        "та",
+        "қай",
+    }
+)
 
 # Scoped DB URL override for in-process FastMCP calls (never exposed as an external tool arg).
 _ACTIVE_MCP_DB_URL: ContextVar[str | None] = ContextVar("_active_mcp_db_url", default=None)
@@ -238,8 +338,12 @@ async def lookup_vendor_bin(
     )
 
 
-def _tokenize(text: str) -> list[str]:
-    return [tok.lower() for tok in TOKEN_RE.findall(text) if len(tok) >= 2]
+def _tokenize(text: str, *, remove_stopwords: bool = True) -> list[str]:
+    raw = [tok.lower() for tok in TOKEN_RE.findall(text) if len(tok) >= 2]
+    if not remove_stopwords:
+        return raw
+    filtered = [tok for tok in raw if tok not in STOPWORDS]
+    return filtered or raw
 
 
 def _char_ngrams(text: str, n: int = 3) -> Counter[str]:
@@ -261,6 +365,107 @@ def _cosine_similarity(a: Counter[str], b: Counter[str]) -> float:
     return dot / (norm_a * norm_b) if norm_a and norm_b else 0.0
 
 
+def rank_policy_clauses(
+    query: str,
+    policies: list[dict[str, str]],
+    *,
+    top_k: int = 3,
+    min_bm25: float = MIN_BM25_SCORE,
+    min_cosine: float = MIN_CHAR3_COSINE,
+) -> list[dict[str, str]]:
+    """Stopword-filtered IDF/BM25 + char-3gram RRF fusion with relevance confidence floor."""
+    if not policies or not query.strip():
+        return []
+
+    q_tokens = _tokenize(query, remove_stopwords=True)
+    q_vec = _char_ngrams(query, n=3)
+
+    doc_tf: dict[str, Counter[str]] = {}
+    doc_len: dict[str, int] = {}
+    doc_ngrams: dict[str, Counter[str]] = {}
+    df: Counter[str] = Counter()
+    by_id: dict[str, dict[str, str]] = {}
+
+    for p in policies:
+        pid = p["id"]
+        by_id[pid] = p
+        corpus = f"{p['title']} {p['body']} {p.get('keywords', '')}"
+        toks = _tokenize(corpus, remove_stopwords=True)
+        doc_tf[pid] = Counter(toks)
+        doc_len[pid] = len(toks)
+        doc_ngrams[pid] = _char_ngrams(corpus, n=3)
+        for tok in set(toks):
+            df[tok] += 1
+
+    num_docs = len(policies)
+    avg_dl = sum(doc_len.values()) / max(num_docs, 1)
+    idf = {
+        tok: math.log(1.0 + (num_docs - freq + 0.5) / (freq + 0.5))
+        for tok, freq in df.items()
+    }
+
+    k1 = 1.5
+    b = 0.75
+    bm25_scores: list[tuple[float, str]] = []
+    ngram_scores: list[tuple[float, str]] = []
+    bm25_by_id: dict[str, float] = {}
+    cos_by_id: dict[str, float] = {}
+
+    for p in policies:
+        pid = p["id"]
+        tf = doc_tf[pid]
+        dl = doc_len[pid]
+        bm25 = 0.0
+        for tok in q_tokens:
+            freq = tf.get(tok, 0)
+            if freq <= 0:
+                continue
+            tok_idf = idf.get(tok, 0.0)
+            denom = freq + k1 * (1.0 - b + b * (dl / max(avg_dl, 1.0)))
+            bm25 += tok_idf * ((freq * (k1 + 1.0)) / denom)
+        cos = _cosine_similarity(q_vec, doc_ngrams[pid])
+        bm25_by_id[pid] = bm25
+        cos_by_id[pid] = cos
+        bm25_scores.append((bm25, pid))
+        ngram_scores.append((cos, pid))
+
+    bm25_scores.sort(key=lambda item: (-item[0], item[1]))
+    ngram_scores.sort(key=lambda item: (-item[0], item[1]))
+
+    fusion: dict[str, float] = {p["id"]: 0.0 for p in policies}
+    for rank, (score, pid) in enumerate(bm25_scores, start=1):
+        if score >= min_bm25:
+            fusion[pid] += 1.0 / (FUSION_K + rank)
+    for rank, (score, pid) in enumerate(ngram_scores, start=1):
+        if score >= min_cosine:
+            fusion[pid] += 1.0 / (FUSION_K + rank)
+
+    eligible_ids = [
+        pid
+        for pid in fusion
+        if (bm25_by_id[pid] >= min_bm25 and cos_by_id[pid] >= MIN_SUPPORT_COSINE)
+        or cos_by_id[pid] >= MIN_STANDALONE_COSINE
+    ]
+    if not eligible_ids:
+        return []
+
+    ranked_ids = sorted(eligible_ids, key=lambda pid: (-fusion[pid], -cos_by_id[pid], pid))
+    limit = max(0, top_k)
+    return [
+        {
+            "id": by_id[pid]["id"],
+            "title": by_id[pid]["title"],
+            "body": by_id[pid]["body"],
+            "keywords": by_id[pid].get("keywords", ""),
+            "fusion_score": f"{fusion[pid]:.4f}",
+            "rrf_score": f"{fusion[pid]:.4f}",
+            "bm25_score": f"{bm25_by_id[pid]:.4f}",
+            "char3_cosine": f"{cos_by_id[pid]:.4f}",
+        }
+        for pid in ranked_ids[:limit]
+    ]
+
+
 async def search_policy_clauses(
     query: str,
     top_k: int = 3,
@@ -269,10 +474,7 @@ async def search_policy_clauses(
     session: AsyncSession | None = None,
     session_factory: async_sessionmaker[AsyncSession] | None = None,
 ) -> list[dict[str, str]]:
-    """Lexical + char-3gram fusion search (no embeddings) across policy clauses."""
-    query_tokens = set(_tokenize(query))
-    query_vec = _char_ngrams(query, n=3)
-
+    """Stopword-filtered BM25 + char-3gram RRF search across policy clauses."""
     if session is not None:
         result = await session.execute(select(PolicyClauseRow))
         rows = list(result.scalars().all())
@@ -289,42 +491,16 @@ async def search_policy_clauses(
     if not rows:
         return []
 
-    lexical_scores: list[tuple[float, str]] = []
-    ngram_scores: list[tuple[float, str]] = []
-    row_by_id = {row.id: row for row in rows}
-
-    for row in rows:
-        corpus = f"{row.title} {row.body} {row.keywords}"
-        doc_tokens = set(_tokenize(corpus))
-        lex = float(len(query_tokens & doc_tokens))
-        cos = _cosine_similarity(query_vec, _char_ngrams(corpus, n=3))
-        lexical_scores.append((lex, row.id))
-        ngram_scores.append((cos, row.id))
-
-    lexical_scores.sort(key=lambda item: (-item[0], item[1]))
-    ngram_scores.sort(key=lambda item: (-item[0], item[1]))
-
-    fusion: dict[str, float] = {row.id: 0.0 for row in rows}
-    for rank, (score, doc_id) in enumerate(lexical_scores, start=1):
-        if score > 0:
-            fusion[doc_id] += 1.0 / (FUSION_K + rank)
-    for rank, (score, doc_id) in enumerate(ngram_scores, start=1):
-        if score > 0:
-            fusion[doc_id] += 1.0 / (FUSION_K + rank)
-
-    ranked_ids = sorted(fusion.keys(), key=lambda doc_id: (-fusion[doc_id], doc_id))
-    limit = max(0, top_k)
-    return [
+    policies = [
         {
-            "id": row_by_id[doc_id].id,
-            "title": row_by_id[doc_id].title,
-            "body": row_by_id[doc_id].body,
-            "keywords": row_by_id[doc_id].keywords,
-            "fusion_score": f"{fusion[doc_id]:.4f}",
-            "rrf_score": f"{fusion[doc_id]:.4f}",
+            "id": row.id,
+            "title": row.title,
+            "body": row.body,
+            "keywords": row.keywords,
         }
-        for doc_id in ranked_ids[:limit]
+        for row in rows
     ]
+    return rank_policy_clauses(query, policies, top_k=top_k)
 
 
 mcp = FastMCP("docflow-kz")

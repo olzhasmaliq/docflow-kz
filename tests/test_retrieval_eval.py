@@ -28,10 +28,14 @@ def test_retrieval_benchmark_meets_recall_and_mrr_gates() -> None:
     assert {"lexical_only", "char_3gram_only", "fusion_rrf"}.issubset(by_name.keys())
 
     fusion = by_name["fusion_rrf"]
-    assert fusion.queries >= 28
-    assert fusion.recall_at_3 >= 0.85
-    assert fusion.mrr_at_3 >= 0.75
+    assert fusion.queries == 34
+    assert fusion.negative_queries == 6
+    assert fusion.recall_at_3 == 1.0
+    assert fusion.mrr_at_3 >= 0.95
+    assert fusion.negative_fp_rate == 0.0
+    assert not any(m["id"] == "Q-16" for m in fusion.misses)
 
     report = format_retrieval_markdown(results, corpus_size=len(SYNTHETIC_POLICIES))
     assert "Recall@3" in report
     assert "MRR@3" in report
+    assert "Neg-Query FPR" in report
