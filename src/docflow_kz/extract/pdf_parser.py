@@ -460,11 +460,16 @@ _CONTRACT_TERM_RE = re.compile(
     r"(\d{4}-\d{2}-\d{2}|\d{2}\.\d{2}\.\d{4})"
 )
 _CONTRACT_CAP_RE = re.compile(
-    r"(?i)(?:максимальная\s+сумма(?:\s+договора)?|предельная\s+сумма(?:\s+договора)?|"
-    r"общая\s+сумма\s+договора|лимит\s+договора|сумма\s+договора|"
-    r"шарттың\s+ең\s+жоғары\s+сомасы|шарт\s+сомасы|"
-    r"max(?:imum)?\s+amount|contract\s+(?:ceiling|cap|limit|value))"
+    r"(?i)(?:новая\s+максимальная\s+сумма(?:\s+договора)?|максимальная\s+сумма(?:\s+договора)?|"
+    r"предельная\s+сумма(?:\s+договора)?|общая\s+сумма\s+договора|лимит\s+договора|"
+    r"сумма\s+договора|шарттың\s+(?:жаңа\s+)?ең\s+жоғары\s+сомасы|шарт\s+сомасы|"
+    r"(?:new\s+)?max(?:imum)?\s+amount|contract\s+(?:ceiling|cap|limit|value))"
     r"(?:\s*\([^)]*\))?(?:\s*:\s*|\s+)(\d[\d\s\u00a0.,]*)"
+)
+_ADDENDUM_VALID_UNTIL_RE = re.compile(
+    r"(?i)(?:продлить\s+(?:срок\s+действия\s+)?до|новый\s+срок\s+действия\s+до|"
+    r"extended?\s+until|new\s+valid\s+until|valid\s+until|дейін\s+ұзарту)"
+    r"[^0-9]{0,20}(\d{4}-\d{2}-\d{2}|\d{2}\.\d{2}\.\d{4})"
 )
 _CONTRACT_VAT_STD_RE = re.compile(
     r"(?i)(?:с\s+ндс|ндс\s*\(?(?:12|16)\s*%\)?|включая\s+ндс|ққс\s*\(?(?:12|16)\s*%\)?|"
@@ -695,6 +700,79 @@ def parse_contract_terms(doc: ExtractedDocument) -> ContractTerms:
         rate_card=rate_card,
         scope_items=scope_items,
         penalty_rate_daily=penalty_rate_daily,
+    )
+
+
+def parse_contract_addendum(doc: ExtractedDocument) -> ContractTerms:
+    """Parse overrides from a KZ/RU/EN contract addendum (Дополнительное соглашение)."""
+    parsed = parse_contract_terms(doc)
+    valid_until = parsed.valid_until
+    if not valid_until:
+        for page in doc.pages:
+            for line in page.lines:
+                if m := _ADDENDUM_VALID_UNTIL_RE.search(line):
+                    valid_until = m.group(1).strip()
+                    break
+            if valid_until:
+                break
+    return parsed.model_copy(update={"valid_until": valid_until})
+
+
+def apply_addendum_to_contract(base: ContractTerms, addendum: ContractTerms) -> ContractTerms:
+    """Merge addendum overrides cleanly on top of base ContractTerms."""
+    merged_rates: list[ContractRateItem] = list(base.rate_card)
+    for override in addendum.rate_card:
+        norm_ov = re.sub(r"\s+", " ", override.description.strip().lower())
+        replaced = False
+        for idx, existing in enumerate(merged_rates):
+            norm_ex = re.sub(r"\s+", " ", existing.description.strip().lower())
+            if norm_ex == norm_ov:
+                merged_rates[idx] = ContractRateItem(
+                    description=override.description,
+                    unit_price=override.unit_price,
+                    max_quantity=(
+                        override.max_quantity
+                        if override.max_quantity is not None
+                        else existing.max_quantity
+                    ),
+                    unit=override.unit or existing.unit,
+                )
+                replaced = True
+                break
+        if not replaced:
+            merged_rates.append(override)
+
+    merged_scope = list(base.scope_items)
+    for item in addendum.scope_items:
+        if item not in merged_scope:
+            merged_scope.append(item)
+    for rate in merged_rates:
+        if rate.description not in merged_scope:
+            merged_scope.append(rate.description)
+
+    return base.model_copy(
+        update={
+            "max_amount": (
+                addendum.max_amount if addendum.max_amount is not None else base.max_amount
+            ),
+            "valid_until": addendum.valid_until or base.valid_until,
+            "vat_mode": addendum.vat_mode if addendum.vat_mode != "unknown" else base.vat_mode,
+            "vat_regime": (
+                addendum.vat_regime if addendum.vat_regime != "unknown" else base.vat_regime
+            ),
+            "stated_vat_rate": (
+                addendum.stated_vat_rate
+                if addendum.stated_vat_rate is not None
+                else base.stated_vat_rate
+            ),
+            "payment_terms_days": (
+                addendum.payment_terms_days
+                if addendum.payment_terms_days is not None
+                else base.payment_terms_days
+            ),
+            "rate_card": merged_rates,
+            "scope_items": merged_scope,
+        }
     )
 
 

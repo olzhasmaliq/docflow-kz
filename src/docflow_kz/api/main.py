@@ -10,7 +10,7 @@ from sqlalchemy import desc, func, select, update
 from sqlalchemy.exc import IntegrityError
 
 from docflow_kz.agent.graph import get_checkpoint_state, run_document_pipeline
-from docflow_kz.agent.reconcile import derive_contract_key, run_reconciliation_pipeline
+from docflow_kz.agent.reconcile import run_reconciliation_pipeline
 from docflow_kz.api.ui import REVIEWER_UI_HTML
 from docflow_kz.config import settings
 from docflow_kz.db.models import (
@@ -34,7 +34,6 @@ from docflow_kz.schemas import (
     Severity,
 )
 from docflow_kz.security.auth import authenticate_headers, resolve_auth_config
-from docflow_kz.tax import resolve_turnover_date
 
 _MAX_LIST_LIMIT = 50
 _UPLOAD_CHUNK_BYTES = 65_536
@@ -211,71 +210,35 @@ def create_app(
     async def reconcile_documents(
         contract: UploadFile = File(...),  # noqa: B008
         invoice: UploadFile = File(...),  # noqa: B008
+        addendum: UploadFile | None = File(default=None),  # noqa: B008
     ) -> ReconciliationReport:
         limit = max_upload_bytes if max_upload_bytes is not None else settings.max_upload_bytes
         contract_bytes = await _read_upload_with_limit(contract, limit)
         invoice_bytes = await _read_upload_with_limit(invoice, limit)
+        addendum_bytes: bytes | None = None
+        addendum_filename: str | None = None
+        if addendum is not None:
+            addendum_bytes = await _read_upload_with_limit(addendum, limit)
+            if not addendum_bytes:
+                raise HTTPException(status_code=400, detail="Addendum PDF file is empty.")
+            addendum_filename = addendum.filename or "addendum.pdf"
         if not contract_bytes or not invoice_bytes:
             raise HTTPException(
                 status_code=400,
                 detail="Both contract and invoice PDF files must be non-empty.",
             )
 
-        report = await run_reconciliation_pipeline(
+        return await run_reconciliation_pipeline(
             contract_bytes=contract_bytes,
             contract_filename=contract.filename or "contract.pdf",
             invoice_bytes=invoice_bytes,
             invoice_filename=invoice.filename or "invoice.pdf",
+            addendum_bytes=addendum_bytes,
+            addendum_filename=addendum_filename,
             db_url=active_db_url,
             provider=active_provider,
+            persist_run=True,
         )
-
-        contract_key = derive_contract_key(report.contract_terms, report.contract_sha256)
-        turnover_iso: str | None = None
-        billed_total_str = "0.00"
-        vendor_bin = ""
-        invoice_doc_num = ""
-        if report.parsed_invoice is not None:
-            t_dt, _ = resolve_turnover_date(report.parsed_invoice)
-            turnover_iso = t_dt.isoformat() if t_dt is not None else None
-            billed_total_str = str(report.parsed_invoice.stated_grand_total)
-            vendor_bin = report.parsed_invoice.vendor_bin
-            invoice_doc_num = report.parsed_invoice.doc_number
-        if not vendor_bin and report.contract_terms is not None:
-            vendor_bin = report.contract_terms.vendor_bin
-
-        session_factory = application.state.session_factory
-        async with session_factory() as session:
-            row = ReconciliationRunRow(
-                reconciliation_id=report.reconciliation_id,
-                contract_key=contract_key,
-                contract_number=report.contract_number,
-                contract_filename=report.contract_filename,
-                invoice_filename=report.invoice_filename,
-                addendum_filename=report.addendum_filename,
-                contract_sha256=report.contract_sha256,
-                invoice_sha256=report.invoice_sha256,
-                vendor_bin=vendor_bin,
-                invoice_doc_number=invoice_doc_num,
-                billed_grand_total=billed_total_str,
-                turnover_date=turnover_iso,
-                status=report.status.value,
-                recommended_action=report.recommended_action,
-                abstained=report.abstained,
-                is_finalized=report.is_finalized,
-                version=1,
-                provider=report.provider,
-                model=report.model,
-                prompt_version=report.prompt_version,
-                policy_version=report.policy_version,
-                tax_rules_version=report.tax_rules_version,
-                payload_json=report.model_dump_json(),
-                created_at=report.created_at,
-            )
-            session.add(row)
-            await session.commit()
-
-        return report
 
     @application.get(
         "/reconciliations",

@@ -80,6 +80,23 @@ class DocumentAuditRow(Base):
     )
 
 
+class ContractLedgerRow(Base):
+    """Transactional cumulative billing ledger per contract_key (prevents split-AVR cap bypass)."""
+
+    __tablename__ = "contract_ledgers"
+
+    contract_key: Mapped[str] = mapped_column(String(128), primary_key=True)
+    committed_total_kzt: Mapped[str] = mapped_column(String(64), nullable=False, default="0.00")
+    committed_quantities_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    committed_run_ids_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utc_now,
+    )
+
+
 class ReconciliationRunRow(Base):
     __tablename__ = "reconciliation_runs"
 
