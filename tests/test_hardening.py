@@ -552,3 +552,36 @@ async def test_all_document_endpoints_require_auth_and_enforce_immutable_audit_t
     assert events[0].note == "Checked totals"
     assert events[0].previous_status == DocumentStatus.PENDING_REVIEW.value
     assert events[0].timestamp is not None
+
+
+@pytest.mark.asyncio
+async def test_pipeline_invokes_all_verification_tools_through_fastmcp_client(tmp_path: Path):
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'mcp_pipeline.db'}"
+    await seed_database(db_url)
+    clean_bytes = (FIXTURES_DIR / "clean_01.pdf").read_bytes()
+
+    called_tools: list[str] = []
+    real_call_tool = Client.call_tool
+
+    async def spy_call_tool(self, name: str, *args, **kwargs):
+        called_tools.append(name)
+        return await real_call_tool(self, name, *args, **kwargs)
+
+    with patch.object(Client, "call_tool", new=spy_call_tool):
+        record = await run_document_pipeline(
+            clean_bytes, "clean_01.pdf", db_url=db_url, provider="mock"
+        )
+
+    assert record.status == DocumentStatus.PENDING_REVIEW
+    assert record.recommended_action == "approve"
+    assert called_tools == [
+        "tool_lookup_vendor_bin",
+        "tool_verify_invoice_math",
+        "tool_search_policy_clauses",
+    ]
+    traced = {entry.tool for entry in record.tool_trace}
+    assert {
+        "mcp:tool_lookup_vendor_bin",
+        "mcp:tool_verify_invoice_math",
+        "mcp:tool_search_policy_clauses",
+    }.issubset(traced)

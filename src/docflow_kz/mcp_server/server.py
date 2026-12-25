@@ -5,6 +5,7 @@ import math
 import os
 import re
 from collections import Counter
+from contextvars import ContextVar, Token
 from decimal import ROUND_HALF_UP, Decimal
 
 from fastmcp import FastMCP
@@ -27,7 +28,20 @@ from docflow_kz.schemas import (
 MONEY_QUANT = Decimal("0.01")
 MATH_TOLERANCE = Decimal("0.05")
 TOKEN_RE = re.compile(r"\w+", flags=re.UNICODE)
-RRF_K = 60
+FUSION_K = 60
+
+# Scoped DB URL override for in-process FastMCP calls (never exposed as an external tool arg).
+_ACTIVE_MCP_DB_URL: ContextVar[str | None] = ContextVar("_active_mcp_db_url", default=None)
+
+
+def set_active_mcp_db_url(db_url: str | None) -> Token[str | None]:
+    """Bind the DB URL used by in-process FastMCP tool calls in the current async context."""
+    return _ACTIVE_MCP_DB_URL.set(db_url)
+
+
+def reset_active_mcp_db_url(token: Token[str | None]) -> None:
+    """Restore the previous in-process FastMCP DB URL context."""
+    _ACTIVE_MCP_DB_URL.reset(token)
 
 
 def _round_money(value: Decimal) -> Decimal:
@@ -209,7 +223,7 @@ async def search_policy_clauses(
     session: AsyncSession | None = None,
     session_factory: async_sessionmaker[AsyncSession] | None = None,
 ) -> list[dict[str, str]]:
-    """Hybrid retrieval (lexical token overlap + char 3-gram cosine) fused via RRF."""
+    """Lexical + char-3gram fusion search (no embeddings) across policy clauses."""
     query_tokens = set(_tokenize(query))
     query_vec = _char_ngrams(query, n=3)
 
@@ -230,7 +244,7 @@ async def search_policy_clauses(
         return []
 
     lexical_scores: list[tuple[float, str]] = []
-    dense_scores: list[tuple[float, str]] = []
+    ngram_scores: list[tuple[float, str]] = []
     row_by_id = {row.id: row for row in rows}
 
     for row in rows:
@@ -239,20 +253,20 @@ async def search_policy_clauses(
         lex = float(len(query_tokens & doc_tokens))
         cos = _cosine_similarity(query_vec, _char_ngrams(corpus, n=3))
         lexical_scores.append((lex, row.id))
-        dense_scores.append((cos, row.id))
+        ngram_scores.append((cos, row.id))
 
     lexical_scores.sort(key=lambda item: (-item[0], item[1]))
-    dense_scores.sort(key=lambda item: (-item[0], item[1]))
+    ngram_scores.sort(key=lambda item: (-item[0], item[1]))
 
-    rrf: dict[str, float] = {row.id: 0.0 for row in rows}
+    fusion: dict[str, float] = {row.id: 0.0 for row in rows}
     for rank, (score, doc_id) in enumerate(lexical_scores, start=1):
         if score > 0:
-            rrf[doc_id] += 1.0 / (RRF_K + rank)
-    for rank, (score, doc_id) in enumerate(dense_scores, start=1):
+            fusion[doc_id] += 1.0 / (FUSION_K + rank)
+    for rank, (score, doc_id) in enumerate(ngram_scores, start=1):
         if score > 0:
-            rrf[doc_id] += 1.0 / (RRF_K + rank)
+            fusion[doc_id] += 1.0 / (FUSION_K + rank)
 
-    ranked_ids = sorted(rrf.keys(), key=lambda doc_id: (-rrf[doc_id], doc_id))
+    ranked_ids = sorted(fusion.keys(), key=lambda doc_id: (-fusion[doc_id], doc_id))
     limit = max(0, top_k)
     return [
         {
@@ -260,7 +274,8 @@ async def search_policy_clauses(
             "title": row_by_id[doc_id].title,
             "body": row_by_id[doc_id].body,
             "keywords": row_by_id[doc_id].keywords,
-            "rrf_score": f"{rrf[doc_id]:.4f}",
+            "fusion_score": f"{fusion[doc_id]:.4f}",
+            "rrf_score": f"{fusion[doc_id]:.4f}",
         }
         for doc_id in ranked_ids[:limit]
     ]
@@ -278,7 +293,7 @@ async def mcp_health(_request: Request) -> JSONResponse:
 @mcp.tool()
 async def tool_lookup_vendor_bin(bin_code: str) -> dict[str, object]:
     """Read-only lookup of a Kazakhstan vendor BIN in the synthetic registry."""
-    result = await lookup_vendor_bin(bin_code=bin_code)
+    result = await lookup_vendor_bin(bin_code=bin_code, db_url=_ACTIVE_MCP_DB_URL.get())
     return result.model_dump(mode="json")
 
 
@@ -297,8 +312,8 @@ def tool_verify_invoice_math(
 
 @mcp.tool()
 async def tool_search_policy_clauses(query: str, top_k: int = 3) -> list[dict[str, str]]:
-    """Read-only hybrid RRF search across KZ corporate accounting and compliance policies."""
-    return await search_policy_clauses(query=query, top_k=top_k)
+    """Read-only lexical + char-3gram fusion search across KZ corporate compliance policies."""
+    return await search_policy_clauses(query=query, top_k=top_k, db_url=_ACTIVE_MCP_DB_URL.get())
 
 
 def main() -> None:
