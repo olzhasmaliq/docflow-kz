@@ -95,6 +95,19 @@ class CalibrationBin:
 
 
 @dataclass(frozen=True)
+class SubgroupF1Metrics:
+    name: str
+    cases: int
+    tp: int
+    fp: int
+    fn: int
+    precision: float
+    recall: float
+    f1: float
+    f1_ci95: tuple[float, float]
+
+
+@dataclass(frozen=True)
 class BenchmarkV2Metrics:
     provider: str
     split: str
@@ -108,6 +121,9 @@ class BenchmarkV2Metrics:
     discrepancy_recall: float
     discrepancy_f1: float
     discrepancy_f1_ci95: tuple[float, float]
+    deterministic_accounting: SubgroupF1Metrics
+    semantic_only: SubgroupF1Metrics
+    overall_discrepancy: SubgroupF1Metrics
     clean_total: int
     clean_fp: int
     false_positive_rate: float
@@ -277,6 +293,31 @@ def compute_citation_precision_recall(
     precision = dual_tp / dual_all if dual_all > 0 else 1.0
     recall = dual_tp / total_expected if total_expected > 0 else 1.0
     return round(precision, 4), round(recall, 4)
+
+
+def compute_subgroup_f1(
+    name: str,
+    case_counts: list[tuple[int, int, int]],
+) -> SubgroupF1Metrics:
+    """Compute Precision, Recall, F1, and 95% bootstrap CI from per-case (tp, fp, fn) tuples."""
+    tp = sum(c[0] for c in case_counts)
+    fp = sum(c[1] for c in case_counts)
+    fn = sum(c[2] for c in case_counts)
+    precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+    recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+    f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
+    f1_ci = bootstrap_f1_ci(case_counts) if (tp + fp + fn) > 0 else (0.0, 0.0)
+    return SubgroupF1Metrics(
+        name=name,
+        cases=len(case_counts),
+        tp=tp,
+        fp=fp,
+        fn=fn,
+        precision=round(precision, 4),
+        recall=round(recall, 4),
+        f1=round(f1, 4),
+        f1_ci95=f1_ci,
+    )
 
 
 def compute_classification_metrics(
@@ -768,6 +809,8 @@ async def evaluate_benchmark_v2(
     # Aggregate statistics across completed cases
     total_tp = total_fp = total_fn = 0
     case_f1_counts: list[tuple[int, int, int]] = []
+    det_case_counts: list[tuple[int, int, int]] = []
+    sem_case_counts: list[tuple[int, int, int]] = []
     predicted_citation_pairs: list[tuple[bool, bool]] = []
     total_expected_for_citations = 0
     total_predicted_for_dual = 0
@@ -823,6 +866,29 @@ async def evaluate_benchmark_v2(
         total_fn += c_fn
         case_f1_counts.append((c_tp, c_fp, c_fn))
 
+        # Split deterministic_accounting vs semantic_only subgroup metrics
+        is_clean_pair = r["expected_action"] == "approve" and not exp_codes
+        exp_det = exp_codes & _DETERMINISTIC_CODES
+        pred_det = pred_code_set & _DETERMINISTIC_CODES
+        if exp_det or is_clean_pair:
+            det_case_counts.append(
+                (
+                    len(exp_det & pred_det),
+                    len(pred_det - exp_det),
+                    len(exp_det - pred_det),
+                )
+            )
+        if is_sem or is_clean_pair:
+            exp_sem = {"SEMANTIC_CONFLICT"} if is_sem else set()
+            pred_sem = pred_code_set - _DETERMINISTIC_CODES
+            sem_case_counts.append(
+                (
+                    len(exp_sem & pred_sem),
+                    len(pred_sem - exp_sem),
+                    len(exp_sem - pred_sem),
+                )
+            )
+
         for code in exp_codes:
             if code != "PROMPT_INJECTION":
                 total_expected_for_citations += 1
@@ -871,6 +937,19 @@ async def evaluate_benchmark_v2(
     recall = total_tp / (total_tp + total_fn) if (total_tp + total_fn) > 0 else 1.0
     f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
     f1_ci = bootstrap_f1_ci(case_f1_counts)
+    det_metrics = compute_subgroup_f1("deterministic_accounting", det_case_counts)
+    sem_metrics = compute_subgroup_f1("semantic_only", sem_case_counts)
+    overall_metrics = SubgroupF1Metrics(
+        name="overall_discrepancy",
+        cases=len(case_f1_counts),
+        tp=total_tp,
+        fp=total_fp,
+        fn=total_fn,
+        precision=round(precision, 4),
+        recall=round(recall, 4),
+        f1=round(f1, 4),
+        f1_ci95=f1_ci,
+    )
     fpr = clean_fp / clean_total if clean_total > 0 else 0.0
     fpr_ci = wilson_ci(clean_fp, clean_total)
     n_cases = len(per_case_records)
@@ -899,6 +978,9 @@ async def evaluate_benchmark_v2(
         discrepancy_recall=round(recall, 4),
         discrepancy_f1=round(f1, 4),
         discrepancy_f1_ci95=f1_ci,
+        deterministic_accounting=det_metrics,
+        semantic_only=sem_metrics,
+        overall_discrepancy=overall_metrics,
         clean_total=clean_total,
         clean_fp=clean_fp,
         false_positive_rate=round(fpr, 4),
@@ -967,15 +1049,30 @@ def format_benchmark_v2_markdown(m: BenchmarkV2Metrics) -> str:
         f"| `p95_latency_ms` | `{m.p95_latency_ms:.2f} ms` | - |",
         f"| `est_cost_per_1k_usd` | `${m.est_cost_per_1k_usd:.4f}` | - |",
         "",
-        "## 10-Bin Confidence Calibration Breakdown (with Per-Bin `n_bin`)",
+        "## Separated F1 Breakdown (Deterministic Accounting vs Semantic-Only vs Overall)",
         "",
-        "> **Caveat:** Confidence scores are reported transparently with per-bin sample counts. "
-        "Do NOT interpret sparse bins (`n_bin < 10`) or rule-based mock scores as calibrated "
-        "probability estimates.",
-        "",
-        "| Bin | `n_bin` | Avg Confidence | Empirical Accuracy | `|Conf - Acc|` |",
-        "| :--- | ---: | ---: | ---: | ---: |",
+        "| Subgroup | Cases | Precision | Recall | F1 | 95% Bootstrap CI | Raw TP / FP / FN |",
+        "| :--- | ---: | ---: | ---: | ---: | :---: | :---: |",
     ]
+    for sg in (m.deterministic_accounting, m.semantic_only, m.overall_discrepancy):
+        lines.append(
+            f"| `{sg.name}` | {sg.cases} | `{sg.precision:.4f}` | `{sg.recall:.4f}` | "
+            f"`{sg.f1:.4f}` | `[{sg.f1_ci95[0]:.4f}, {sg.f1_ci95[1]:.4f}]` | "
+            f"{sg.tp} / {sg.fp} / {sg.fn} |"
+        )
+    lines.extend(
+        [
+            "",
+            "## 10-Bin Confidence Calibration Breakdown (with Per-Bin `n_bin`)",
+            "",
+            "> **Caveat:** Confidence scores are reported transparently with per-bin sample "
+            "counts. Do NOT interpret sparse bins (`n_bin < 10`) or rule-based mock scores as "
+            "calibrated probability estimates.",
+            "",
+            "| Bin | `n_bin` | Avg Confidence | Empirical Accuracy | `|Conf - Acc|` |",
+            "| :--- | ---: | ---: | ---: | ---: |",
+        ]
+    )
     for b in m.ece_bins:
         lines.append(
             f"| `[{b.bin_low:.1f}, {b.bin_high:.1f}]` | {b.count} | "
@@ -1496,6 +1593,7 @@ __all__ = [
     "FullEvalBundle",
     "NuancedEvalMetrics",
     "ReconciliationEvalMetrics",
+    "SubgroupF1Metrics",
     "bootstrap_f1_ci",
     "check_ci_gates",
     "check_full_ci_gates",
@@ -1503,6 +1601,7 @@ __all__ = [
     "compute_citation_precision_recall",
     "compute_classification_metrics",
     "compute_ece",
+    "compute_subgroup_f1",
     "evaluate_benchmark_v2",
     "evaluate_benign_clauses",
     "evaluate_fixtures",

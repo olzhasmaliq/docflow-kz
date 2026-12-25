@@ -76,6 +76,11 @@ _ABSTENTION_CONFIDENCE_THRESHOLD = 0.70
 _RATE_MATCH_THRESHOLD = 0.42
 _SCOPE_MATCH_THRESHOLD = 0.35
 _POLICY_ID_CODE_RE = re.compile(r"^POL-\d{3}$", re.IGNORECASE)
+_DETERMINISTIC_LLM_ECHO_RE = re.compile(
+    r"(?:MAX_AMOUNT|AMOUNT_CAP|CAP_EXCEEDED|VAT_REGIME|VAT_RATE|VAT_MISMATCH|"
+    r"BIN_MISMATCH|COUNTERPARTY_MISMATCH|LINE_TOTAL|SUBTOTAL_MISMATCH|GRAND_TOTAL)",
+    re.IGNORECASE,
+)
 _CAS_MAX_RETRIES = 6
 
 # Per-(db_url, contract_key, event_loop_id) locks for atomic SQLite / in-process concurrency.
@@ -1365,6 +1370,7 @@ async def run_reconciliation_pipeline(
         if (
             sem.severity == "info"
             or _POLICY_ID_CODE_RE.match(code_clean)
+            or _DETERMINISTIC_LLM_ECHO_RE.search(code_clean)
             or code_clean in existing_codes
         ):
             continue

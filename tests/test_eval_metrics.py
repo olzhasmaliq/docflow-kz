@@ -17,6 +17,7 @@ from evals.run_eval import (  # noqa: E402
     compute_citation_precision_recall,
     compute_classification_metrics,
     compute_ece,
+    compute_subgroup_f1,
     evaluate_benchmark_v2,
     evaluate_nuanced_contracts,
     evaluate_reconciliation_pairs,
@@ -138,8 +139,28 @@ async def test_benchmark_v2_dev_split_runs_cleanly_with_mock(tmp_path: Path) -> 
     assert metrics.discrepancy_f1 >= 0.90
     assert metrics.false_positive_rate == 0.0
     assert metrics.abstention_accuracy == 1.0
+    assert metrics.deterministic_accounting.f1 == 1.0
+    assert metrics.semantic_only.tp == 0
+    assert metrics.semantic_only.fn == 1
+    assert metrics.semantic_only.f1 == 0.0
+    assert metrics.overall_discrepancy.f1 == metrics.discrepancy_f1
     assert ckpt.exists()
     assert len(ckpt.read_text(encoding="utf-8").splitlines()) == 20
     md = format_benchmark_v2_markdown(metrics)
+    assert "Separated F1 Breakdown" in md
+    assert "`deterministic_accounting`" in md
+    assert "`semantic_only`" in md
     assert "10-Bin Confidence Calibration Breakdown" in md
     assert "`n_bin`" in md
+
+
+def test_compute_subgroup_f1_separates_deterministic_and_semantic() -> None:
+    det = compute_subgroup_f1("deterministic_accounting", [(1, 0, 0), (1, 0, 0), (0, 0, 0)])
+    assert (det.tp, det.fp, det.fn) == (2, 0, 0)
+    assert det.f1 == 1.0
+
+    sem = compute_subgroup_f1("semantic_only", [(1, 0, 0), (0, 1, 0), (0, 0, 1)])
+    assert (sem.tp, sem.fp, sem.fn) == (1, 1, 1)
+    assert sem.precision == 0.5
+    assert sem.recall == 0.5
+    assert sem.f1 == 0.5
