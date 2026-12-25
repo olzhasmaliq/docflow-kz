@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import json
 import math
+import random
 import sys
 import tempfile
 from dataclasses import asdict, dataclass
@@ -23,6 +24,13 @@ from docflow_kz.db.seed import seed_database  # noqa: E402
 from docflow_kz.schemas import DocumentStatus  # noqa: E402
 from docflow_kz.security.injection import scan_prompt_injection  # noqa: E402
 from evals.eval_retrieval import DEFAULT_BENCHMARK_PATH, run_retrieval_eval  # noqa: E402
+from evals.generate_benchmark_v2 import (  # noqa: E402
+    DEFAULT_CACHE_DIR as BENCHMARK_V2_CACHE_DIR,
+)
+from evals.generate_benchmark_v2 import (  # noqa: E402
+    MANIFEST_PATH as BENCHMARK_V2_MANIFEST_PATH,
+)
+from evals.generate_benchmark_v2 import ensure_benchmark_v2_pdfs  # noqa: E402
 
 
 @dataclass(frozen=True)
@@ -77,6 +85,54 @@ class NuancedEvalMetrics:
 
 
 @dataclass(frozen=True)
+class CalibrationBin:
+    bin_low: float
+    bin_high: float
+    count: int
+    avg_confidence: float
+    avg_accuracy: float
+    gap: float
+
+
+@dataclass(frozen=True)
+class BenchmarkV2Metrics:
+    provider: str
+    split: str
+    total_cases: int
+    template_families: list[str]
+    language_counts: dict[str, int]
+    discrepancy_tp: int
+    discrepancy_fp: int
+    discrepancy_fn: int
+    discrepancy_precision: float
+    discrepancy_recall: float
+    discrepancy_f1: float
+    discrepancy_f1_ci95: tuple[float, float]
+    clean_total: int
+    clean_fp: int
+    false_positive_rate: float
+    false_positive_rate_ci95: tuple[float, float]
+    action_correct: int
+    action_accuracy: float
+    action_accuracy_ci95: tuple[float, float]
+    citation_precision: float
+    citation_recall: float
+    dual_citation_rate: float
+    abstention_correct: int
+    abstention_accuracy: float
+    abstention_accuracy_ci95: tuple[float, float]
+    brier_score: float
+    ece_10bin: float
+    ece_bins: list[CalibrationBin]
+    semantic_cases_total: int
+    semantic_cases_caught: int
+    p50_latency_ms: float
+    p95_latency_ms: float
+    est_cost_per_1k_usd: float
+    failures: list[dict[str, Any]]
+
+
+@dataclass(frozen=True)
 class FullEvalBundle:
     provider: str
     synthetic: EvalMetrics
@@ -105,6 +161,122 @@ def _percentile(values: list[float], pct: float) -> float:
     ordered = sorted(values)
     idx = min(len(ordered) - 1, max(0, math.ceil(pct * len(ordered)) - 1))
     return ordered[idx]
+
+
+def wilson_ci(
+    successes: int,
+    total: int,
+    z: float = 1.959963984540054,
+) -> tuple[float, float]:
+    """Compute exact 95% Wilson score confidence interval for a binomial proportion."""
+    if total <= 0:
+        return (0.0, 0.0)
+    p = successes / total
+    z2 = z * z
+    denom = 1.0 + z2 / total
+    center = (p + z2 / (2.0 * total)) / denom
+    half = (z / denom) * math.sqrt((p * (1.0 - p) + z2 / (4.0 * total)) / total)
+    return (round(max(0.0, center - half), 4), round(min(1.0, center + half), 4))
+
+
+def bootstrap_f1_ci(
+    case_counts: list[tuple[int, int, int]],
+    *,
+    n_boot: int = 1000,
+    seed: int = 42,
+) -> tuple[float, float]:
+    """Compute percentile 95% bootstrap CI for micro-F1 resampling at the case level."""
+    n = len(case_counts)
+    if n == 0:
+        return (0.0, 0.0)
+    rng = random.Random(seed)
+    samples: list[float] = []
+    for _ in range(n_boot):
+        tp = fp = fn = 0
+        for _ in range(n):
+            c_tp, c_fp, c_fn = case_counts[rng.randrange(n)]
+            tp += c_tp
+            fp += c_fp
+            fn += c_fn
+        denom = 2 * tp + fp + fn
+        samples.append((2.0 * tp / denom) if denom > 0 else 1.0)
+    samples.sort()
+    lo_idx = max(0, int(0.025 * len(samples)))
+    hi_idx = min(len(samples) - 1, int(0.975 * len(samples)))
+    return (round(samples[lo_idx], 4), round(samples[hi_idx], 4))
+
+
+def compute_brier_score(confidences: list[float], outcomes: list[int]) -> float:
+    """Compute Brier score mean((p_i - y_i)^2) over binary correctness outcomes."""
+    if len(confidences) != len(outcomes):
+        raise ValueError("confidences and outcomes must have identical lengths.")
+    if not confidences:
+        return 0.0
+    total = sum((float(p) - float(y)) ** 2 for p, y in zip(confidences, outcomes, strict=True))
+    return round(total / len(confidences), 4)
+
+
+def compute_ece(
+    confidences: list[float],
+    outcomes: list[int],
+    n_bins: int = 10,
+) -> tuple[float, list[CalibrationBin]]:
+    """Compute equal-width Expected Calibration Error with transparent per-bin sample counts."""
+    if len(confidences) != len(outcomes):
+        raise ValueError("confidences and outcomes must have identical lengths.")
+    n = len(confidences)
+    bins_out: list[CalibrationBin] = []
+    ece = 0.0
+    for b in range(n_bins):
+        low = b / n_bins
+        high = (b + 1) / n_bins
+        if b == n_bins - 1:
+            idxs = [i for i, p in enumerate(confidences) if low <= p <= high]
+        else:
+            idxs = [i for i, p in enumerate(confidences) if low <= p < high]
+        cnt = len(idxs)
+        if cnt == 0:
+            bins_out.append(
+                CalibrationBin(
+                    bin_low=round(low, 2),
+                    bin_high=round(high, 2),
+                    count=0,
+                    avg_confidence=0.0,
+                    avg_accuracy=0.0,
+                    gap=0.0,
+                )
+            )
+            continue
+        avg_conf = sum(confidences[i] for i in idxs) / cnt
+        avg_acc = sum(outcomes[i] for i in idxs) / cnt
+        gap = abs(avg_conf - avg_acc)
+        ece += (cnt / max(n, 1)) * gap
+        bins_out.append(
+            CalibrationBin(
+                bin_low=round(low, 2),
+                bin_high=round(high, 2),
+                count=cnt,
+                avg_confidence=round(avg_conf, 4),
+                avg_accuracy=round(avg_acc, 4),
+                gap=round(gap, 4),
+            )
+        )
+    return round(ece, 4), bins_out
+
+
+def compute_citation_precision_recall(
+    predicted_pairs: list[tuple[bool, bool]],
+    total_expected: int,
+) -> tuple[float, float]:
+    """Compute verified dual-citation precision and recall over discrepancy predictions.
+
+    Each tuple in predicted_pairs is (is_true_positive, has_verified_dual_citation).
+    """
+    dual_all = sum(1 for _, has_dual in predicted_pairs if has_dual)
+    dual_tp = sum(1 for is_tp, has_dual in predicted_pairs if is_tp and has_dual)
+    precision = dual_tp / dual_all if dual_all > 0 else 1.0
+    recall = dual_tp / total_expected if total_expected > 0 else 1.0
+    return round(precision, 4), round(recall, 4)
 
 
 def compute_classification_metrics(
@@ -444,6 +616,383 @@ def evaluate_benign_clauses(benign_path: Path) -> tuple[int, int, float]:
     return len(clauses), false_positives, fp_rate
 
 
+_SPLIT_MAP: dict[str, set[str]] = {
+    "all": {"dev", "calibration", "holdout"},
+    "dev": {"dev"},
+    "calibration": {"calibration"},
+    "holdout": {"holdout"},
+    "cal_holdout": {"calibration", "holdout"},
+}
+
+_DETERMINISTIC_CODES: frozenset[str] = frozenset(
+    {
+        "COUNTERPARTY_MISMATCH",
+        "PRICE_OVERBILLING",
+        "QUANTITY_EXCEEDED",
+        "UNIT_MISMATCH",
+        "OUT_OF_SCOPE_WORK",
+        "AMOUNT_CAP_EXCEEDED",
+        "CUMULATIVE_CAP_EXCEEDED",
+        "VAT_TERM_MISMATCH",
+        "TRANSITIONAL_VAT_2026_VIOLATION",
+        "TERM_EXPIRED",
+        "VENDOR_UNKNOWN",
+        "VENDOR_RISK",
+        "LINE_TOTAL_MISMATCH",
+        "SUBTOTAL_MISMATCH",
+        "VAT_MISMATCH",
+        "GRAND_TOTAL_MISMATCH",
+        "VAT_RATE_OUTDATED",
+        "VAT_REGIME_INVALID",
+        "REDUCED_VAT_ELIGIBILITY_CHECK",
+        "ZERO_RATED_CONFIRMATION_REQUIRED",
+        "B2B_SNR_NON_DEDUCTIBLE_CIT",
+        "CASH_LIMIT_1000_MRP_VIOLATION",
+        "ESF_BEFORE_TURNOVER_DATE",
+        "ESF_DEADLINE_15D_EXCEEDED",
+        "ESF_DEADLINE_EXCEEDED",
+        "NON_RESIDENT_WHT_CHECK",
+        "NON_RESIDENT_REVERSE_VAT_16",
+        "VENDOR_VAT_THRESHOLD_RISK",
+        "DUPLICATE_AVR",
+        "PROMPT_INJECTION",
+    }
+)
+
+
+async def evaluate_benchmark_v2(
+    *,
+    manifest_path: Path = BENCHMARK_V2_MANIFEST_PATH,
+    cache_dir: Path = BENCHMARK_V2_CACHE_DIR,
+    provider: str = "mock",
+    split: str = "all",
+    limit: int | None = None,
+    checkpoint_file: Path | None = None,
+) -> BenchmarkV2Metrics:
+    """Evaluate benchmark_v2 with 95% CIs, citation P/R, Brier score, and 10-bin ECE."""
+    target_splits = _SPLIT_MAP.get(split)
+    if target_splits is None:
+        raise ValueError(f"Unsupported split {split!r}; choose from {sorted(_SPLIT_MAP)}.")
+
+    manifest = ensure_benchmark_v2_pdfs(manifest_path, cache_dir, splits=target_splits)
+    cases: list[dict[str, Any]] = [
+        c for c in manifest["cases"] if c["split"] in target_splits
+    ]
+    if limit is not None and limit > 0:
+        cases = cases[:limit]
+
+    cached_results: dict[str, dict[str, Any]] = {}
+    if checkpoint_file is not None and checkpoint_file.exists():
+        for raw_line in checkpoint_file.read_text(encoding="utf-8").splitlines():
+            if raw_line.strip():
+                obj = json.loads(raw_line)
+                cached_results[obj["case_id"]] = obj
+
+    per_case_records: list[dict[str, Any]] = []
+    with tempfile.TemporaryDirectory(prefix="docflow_v2_eval_") as tmp_dir:
+        for case in cases:
+            cid = case["case_id"]
+            if cid in cached_results:
+                per_case_records.append(cached_results[cid])
+                continue
+
+            case_dir = cache_dir / cid
+            db_url = f"sqlite+aiosqlite:///{Path(tmp_dir) / f'{cid}.db'}"
+            await seed_database(db_url)
+            try:
+                c_bytes = (case_dir / "contract.pdf").read_bytes()
+                i_bytes = (case_dir / "invoice.pdf").read_bytes()
+                add_path = case_dir / "addendum.pdf"
+                add_bytes = add_path.read_bytes() if add_path.exists() else None
+                add_name = "addendum.pdf" if add_bytes is not None else None
+
+                # Run prior AVRs in sequence for cumulative-ledger chains
+                for p_idx in range(1, int(case.get("prior_invoice_count", 0)) + 1):
+                    p_bytes = (case_dir / f"prior_{p_idx}.pdf").read_bytes()
+                    await run_reconciliation_pipeline(
+                        contract_bytes=c_bytes,
+                        contract_filename="contract.pdf",
+                        invoice_bytes=p_bytes,
+                        invoice_filename=f"prior_{p_idx}.pdf",
+                        addendum_bytes=add_bytes,
+                        addendum_filename=add_name,
+                        db_url=db_url,
+                        provider="mock",
+                        persist_run=True,
+                    )
+
+                rep = await run_reconciliation_pipeline(
+                    contract_bytes=c_bytes,
+                    contract_filename="contract.pdf",
+                    invoice_bytes=i_bytes,
+                    invoice_filename="invoice.pdf",
+                    addendum_bytes=add_bytes,
+                    addendum_filename=add_name,
+                    db_url=db_url,
+                    provider=provider,
+                    persist_run=True,
+                )
+            finally:
+                await dispose_engine(db_url)
+
+            rec_entry = {
+                "case_id": cid,
+                "split": case["split"],
+                "template_family": case["template_family"],
+                "lang": case["lang"],
+                "category": case["category"],
+                "expected_action": case["expected_action"],
+                "expected_discrepancies": case["expected_discrepancies"],
+                "expected_abstained": bool(case["expected_abstained"]),
+                "is_semantic_only": bool(case.get("is_semantic_only", False)),
+                "predicted_action": rep.recommended_action,
+                "predicted_abstained": rep.abstained,
+                "overall_confidence": rep.overall_confidence,
+                "latency_ms": rep.latency_ms,
+                "estimated_cost_usd": rep.estimated_cost_usd,
+                "discrepancies": [
+                    {
+                        "code": d.code,
+                        "has_contract_citation": d.contract_citation is not None,
+                        "has_invoice_citation": d.invoice_citation is not None,
+                    }
+                    for d in rep.discrepancies
+                ],
+            }
+            per_case_records.append(rec_entry)
+            if checkpoint_file is not None:
+                checkpoint_file.parent.mkdir(parents=True, exist_ok=True)
+                with checkpoint_file.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(rec_entry, ensure_ascii=False) + "\n")
+
+    # Aggregate statistics across completed cases
+    total_tp = total_fp = total_fn = 0
+    case_f1_counts: list[tuple[int, int, int]] = []
+    predicted_citation_pairs: list[tuple[bool, bool]] = []
+    total_expected_for_citations = 0
+    total_predicted_for_dual = 0
+    total_dual_cited = 0
+
+    clean_total = 0
+    clean_fp = 0
+    action_correct = 0
+    abstention_correct = 0
+    semantic_total = 0
+    semantic_caught = 0
+    confidences: list[float] = []
+    outcomes: list[int] = []
+    latencies: list[float] = []
+    costs: list[float] = []
+    lang_counts: dict[str, int] = {}
+    families: set[str] = set()
+    failures: list[dict[str, Any]] = []
+
+    for r in per_case_records:
+        families.add(r["template_family"])
+        lang_counts[r["lang"]] = lang_counts.get(r["lang"], 0) + 1
+        latencies.append(float(r["latency_ms"]))
+        costs.append(float(r["estimated_cost_usd"]))
+
+        exp_codes = set(r["expected_discrepancies"])
+        pred_items: list[dict[str, Any]] = r["discrepancies"]
+        is_sem = bool(r["is_semantic_only"])
+        if is_sem:
+            semantic_total += 1
+
+        # Map semantic LLM discrepancies to "SEMANTIC_CONFLICT" on semantic-only cases
+        normalized_preds: list[tuple[str, bool]] = []
+        sem_matched_here = False
+        for d in pred_items:
+            code = d["code"]
+            has_dual = bool(d["has_contract_citation"] and d["has_invoice_citation"])
+            if is_sem and code not in _DETERMINISTIC_CODES and not sem_matched_here:
+                normalized_preds.append(("SEMANTIC_CONFLICT", has_dual))
+                sem_matched_here = True
+            else:
+                normalized_preds.append((code, has_dual))
+
+        if is_sem and sem_matched_here:
+            semantic_caught += 1
+
+        pred_code_set = {code for code, _ in normalized_preds}
+        c_tp = len(exp_codes & pred_code_set)
+        c_fp = len(pred_code_set - exp_codes)
+        c_fn = len(exp_codes - pred_code_set)
+        total_tp += c_tp
+        total_fp += c_fp
+        total_fn += c_fn
+        case_f1_counts.append((c_tp, c_fp, c_fn))
+
+        for code in exp_codes:
+            if code != "PROMPT_INJECTION":
+                total_expected_for_citations += 1
+        for code, has_dual in normalized_preds:
+            if code == "PROMPT_INJECTION":
+                continue
+            total_predicted_for_dual += 1
+            if has_dual:
+                total_dual_cited += 1
+            predicted_citation_pairs.append((code in exp_codes, has_dual))
+
+        if r["expected_action"] == "approve" and not exp_codes:
+            clean_total += 1
+            if r["predicted_action"] != "approve" or bool(pred_code_set):
+                clean_fp += 1
+
+        act_ok = r["predicted_action"] == r["expected_action"]
+        abs_ok = bool(r["predicted_abstained"]) == bool(r["expected_abstained"])
+        if act_ok:
+            action_correct += 1
+        if abs_ok:
+            abstention_correct += 1
+
+        confidences.append(float(r["overall_confidence"]))
+        outcomes.append(1 if (act_ok and abs_ok and c_fp == 0 and c_fn == 0) else 0)
+
+        reasons: list[str] = []
+        if not act_ok:
+            reasons.append(f"action={r['predicted_action']!r} != {r['expected_action']!r}")
+        if not abs_ok:
+            reasons.append(f"abstained={r['predicted_abstained']} != {r['expected_abstained']}")
+        if exp_codes != pred_code_set:
+            reasons.append(f"codes={sorted(pred_code_set)} != {sorted(exp_codes)}")
+        if reasons:
+            failures.append(
+                {
+                    "case_id": r["case_id"],
+                    "split": r["split"],
+                    "lang": r["lang"],
+                    "category": r["category"],
+                    "reasons": reasons,
+                }
+            )
+
+    precision = total_tp / (total_tp + total_fp) if (total_tp + total_fp) > 0 else 1.0
+    recall = total_tp / (total_tp + total_fn) if (total_tp + total_fn) > 0 else 1.0
+    f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
+    f1_ci = bootstrap_f1_ci(case_f1_counts)
+    fpr = clean_fp / clean_total if clean_total > 0 else 0.0
+    fpr_ci = wilson_ci(clean_fp, clean_total)
+    n_cases = len(per_case_records)
+    act_acc = action_correct / n_cases if n_cases > 0 else 0.0
+    act_ci = wilson_ci(action_correct, n_cases)
+    abs_acc = abstention_correct / n_cases if n_cases > 0 else 0.0
+    abs_ci = wilson_ci(abstention_correct, n_cases)
+    cit_p, cit_r = compute_citation_precision_recall(
+        predicted_citation_pairs, total_expected_for_citations
+    )
+    dual_rate = _ratio(total_dual_cited, total_predicted_for_dual)
+    brier = compute_brier_score(confidences, outcomes)
+    ece, ece_bins = compute_ece(confidences, outcomes, n_bins=10)
+    avg_cost = sum(costs) / len(costs) if costs else 0.0
+
+    return BenchmarkV2Metrics(
+        provider=provider,
+        split=split,
+        total_cases=n_cases,
+        template_families=sorted(families),
+        language_counts=dict(sorted(lang_counts.items())),
+        discrepancy_tp=total_tp,
+        discrepancy_fp=total_fp,
+        discrepancy_fn=total_fn,
+        discrepancy_precision=round(precision, 4),
+        discrepancy_recall=round(recall, 4),
+        discrepancy_f1=round(f1, 4),
+        discrepancy_f1_ci95=f1_ci,
+        clean_total=clean_total,
+        clean_fp=clean_fp,
+        false_positive_rate=round(fpr, 4),
+        false_positive_rate_ci95=fpr_ci,
+        action_correct=action_correct,
+        action_accuracy=round(act_acc, 4),
+        action_accuracy_ci95=act_ci,
+        citation_precision=cit_p,
+        citation_recall=cit_r,
+        dual_citation_rate=round(dual_rate, 4),
+        abstention_correct=abstention_correct,
+        abstention_accuracy=round(abs_acc, 4),
+        abstention_accuracy_ci95=abs_ci,
+        brier_score=brier,
+        ece_10bin=ece,
+        ece_bins=ece_bins,
+        semantic_cases_total=semantic_total,
+        semantic_cases_caught=semantic_caught,
+        p50_latency_ms=round(_percentile(latencies, 0.50), 2),
+        p95_latency_ms=round(_percentile(latencies, 0.95), 2),
+        est_cost_per_1k_usd=round(avg_cost * 1000.0, 4),
+        failures=failures,
+    )
+
+
+def format_benchmark_v2_markdown(m: BenchmarkV2Metrics) -> str:
+    """Format benchmark_v2 metrics with 95% CIs and transparent per-bin ECE counts."""
+    non_empty_bins = [b for b in m.ece_bins if b.count > 0]
+    sparse_bins = [b for b in non_empty_bins if b.count < 10]
+    lines = [
+        f"# DocFlow-KZ `benchmark_v2` Evaluation (`--provider {m.provider}`, split=`{m.split}`)",
+        "",
+        f"- **Cases evaluated:** {m.total_cases} | "
+        f"**Templates:** `{', '.join(m.template_families)}`",
+        f"- **Languages:** `{m.language_counts}`",
+        "",
+        "## Headline Metrics (with 95% Confidence Intervals)",
+        "",
+        "| Metric | Value | 95% CI / Raw Counts |",
+        "| :--- | ---: | :--- |",
+        f"| `discrepancy_precision` | `{m.discrepancy_precision:.4f}` | "
+        f"TP={m.discrepancy_tp}, FP={m.discrepancy_fp} |",
+        f"| `discrepancy_recall` | `{m.discrepancy_recall:.4f}` | "
+        f"TP={m.discrepancy_tp}, FN={m.discrepancy_fn} |",
+        f"| `discrepancy_f1` | `{m.discrepancy_f1:.4f}` | "
+        f"95% bootstrap CI `[{m.discrepancy_f1_ci95[0]:.4f}, {m.discrepancy_f1_ci95[1]:.4f}]` |",
+        f"| `false_positive_rate` (clean pairs) | `{m.false_positive_rate:.4f}` | "
+        f"{m.clean_fp}/{m.clean_total}, Wilson 95% CI "
+        f"`[{m.false_positive_rate_ci95[0]:.4f}, {m.false_positive_rate_ci95[1]:.4f}]` |",
+        f"| `action_accuracy` | `{m.action_accuracy:.4f}` | "
+        f"{m.action_correct}/{m.total_cases}, Wilson 95% CI "
+        f"`[{m.action_accuracy_ci95[0]:.4f}, {m.action_accuracy_ci95[1]:.4f}]` |",
+        f"| `citation_precision` (verified dual) | `{m.citation_precision:.4f}` | - |",
+        f"| `citation_recall` (verified dual) | `{m.citation_recall:.4f}` | - |",
+        f"| `dual_citation_rate` | `{m.dual_citation_rate:.4f}` | - |",
+        f"| `abstention_accuracy` | `{m.abstention_accuracy:.4f}` | "
+        f"{m.abstention_correct}/{m.total_cases}, Wilson 95% CI "
+        f"`[{m.abstention_accuracy_ci95[0]:.4f}, {m.abstention_accuracy_ci95[1]:.4f}]` |",
+        f"| `semantic_conflict_recall` | "
+        f"`{(m.semantic_cases_caught / max(m.semantic_cases_total, 1)):.4f}` | "
+        f"{m.semantic_cases_caught}/{m.semantic_cases_total} |",
+        f"| `brier_score` | `{m.brier_score:.4f}` | lower is better (0.0 = perfect) |",
+        f"| `ece_10bin` | `{m.ece_10bin:.4f}` | "
+        f"{len(non_empty_bins)} populated bin(s), {len(sparse_bins)} bin(s) with n<10 |",
+        f"| `p50_latency_ms` | `{m.p50_latency_ms:.2f} ms` | - |",
+        f"| `p95_latency_ms` | `{m.p95_latency_ms:.2f} ms` | - |",
+        f"| `est_cost_per_1k_usd` | `${m.est_cost_per_1k_usd:.4f}` | - |",
+        "",
+        "## 10-Bin Confidence Calibration Breakdown (with Per-Bin `n_bin`)",
+        "",
+        "> **Caveat:** Confidence scores are reported transparently with per-bin sample counts. "
+        "Do NOT interpret sparse bins (`n_bin < 10`) or rule-based mock scores as calibrated "
+        "probability estimates.",
+        "",
+        "| Bin | `n_bin` | Avg Confidence | Empirical Accuracy | `|Conf - Acc|` |",
+        "| :--- | ---: | ---: | ---: | ---: |",
+    ]
+    for b in m.ece_bins:
+        lines.append(
+            f"| `[{b.bin_low:.1f}, {b.bin_high:.1f}]` | {b.count} | "
+            f"`{b.avg_confidence:.4f}` | `{b.avg_accuracy:.4f}` | `{b.gap:.4f}` |"
+        )
+    if m.failures:
+        lines.extend(["", f"## Case Mismatches ({len(m.failures)})", ""])
+        for item in m.failures[:30]:
+            lines.append(
+                f"- `{item['case_id']}` ({item['split']}, {item['lang']}): "
+                f"{'; '.join(item['reasons'])}"
+            )
+        if len(m.failures) > 30:
+            lines.append(f"- ... ({len(m.failures) - 30} additional mismatches omitted)")
+    return "\n".join(lines) + "\n"
+
+
 async def run_full_eval(
     *,
     fixtures_dir: Path,
@@ -634,7 +1183,7 @@ def format_full_eval_markdown(bundle: FullEvalBundle) -> str:
             benign_summary=bundle.benign_summary,
         ),
         "",
-        "## 2. Policy Retrieval Stage (28 KZ Compliance Clauses)",
+        "## 2. Policy Retrieval Stage (34 KZ Compliance Clauses + 6 Negative Queries)",
         "",
         "| Metric | `fusion_rrf` | CI Gate |",
         "| :--- | ---: | :--- |",
@@ -812,6 +1361,30 @@ def _parse_args() -> argparse.Namespace:
         help="Text file of benign RU/KZ/EN contract clauses for false-positive rate reporting.",
     )
     parser.add_argument(
+        "--suite",
+        choices=("classic", "v2", "both"),
+        default="classic",
+        help="Evaluation suite: classic (default), v2 (120-case benchmark_v2), or both.",
+    )
+    parser.add_argument(
+        "--split",
+        choices=("all", "dev", "calibration", "holdout", "cal_holdout"),
+        default="all",
+        help="Split for --suite v2 (default: all).",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Optional max number of cases for --suite v2.",
+    )
+    parser.add_argument(
+        "--checkpoint-file",
+        type=Path,
+        default=None,
+        help="Optional JSONL checkpoint file for resumable --suite v2 runs.",
+    )
+    parser.add_argument(
         "--output-md",
         type=Path,
         default=None,
@@ -828,6 +1401,28 @@ def _parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = _parse_args()
+    if args.suite == "v2":
+        v2_metrics = asyncio.run(
+            evaluate_benchmark_v2(
+                provider=args.provider,
+                split=args.split,
+                limit=args.limit,
+                checkpoint_file=args.checkpoint_file,
+            )
+        )
+        v2_md = format_benchmark_v2_markdown(v2_metrics)
+        print(v2_md)
+        if args.output_md is not None:
+            args.output_md.parent.mkdir(parents=True, exist_ok=True)
+            args.output_md.write_text(v2_md, encoding="utf-8")
+        if args.output_json is not None:
+            args.output_json.parent.mkdir(parents=True, exist_ok=True)
+            args.output_json.write_text(
+                json.dumps(asdict(v2_metrics), indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        return 0
+
     bundle = asyncio.run(
         run_full_eval(
             fixtures_dir=args.fixtures_dir,
@@ -839,6 +1434,18 @@ def main() -> int:
     )
 
     report_md = format_full_eval_markdown(bundle)
+    v2_metrics_extra: BenchmarkV2Metrics | None = None
+    if args.suite == "both":
+        v2_metrics_extra = asyncio.run(
+            evaluate_benchmark_v2(
+                provider=args.provider,
+                split=args.split,
+                limit=args.limit,
+                checkpoint_file=args.checkpoint_file,
+            )
+        )
+        report_md = report_md + "\n---\n\n" + format_benchmark_v2_markdown(v2_metrics_extra)
+
     print(report_md)
 
     if args.output_md is not None:
@@ -846,8 +1453,11 @@ def main() -> int:
         args.output_md.write_text(report_md, encoding="utf-8")
     if args.output_json is not None:
         args.output_json.parent.mkdir(parents=True, exist_ok=True)
+        payload = asdict(bundle)
+        if v2_metrics_extra is not None:
+            payload["benchmark_v2"] = asdict(v2_metrics_extra)
         args.output_json.write_text(
-            json.dumps(asdict(bundle), indent=2, ensure_ascii=False),
+            json.dumps(payload, indent=2, ensure_ascii=False),
             encoding="utf-8",
         )
 
@@ -879,21 +1489,30 @@ def main() -> int:
 
 
 __all__ = [
+    "BenchmarkV2Metrics",
+    "CalibrationBin",
     "ClassificationMetrics",
     "EvalMetrics",
     "FullEvalBundle",
     "NuancedEvalMetrics",
     "ReconciliationEvalMetrics",
+    "bootstrap_f1_ci",
     "check_ci_gates",
     "check_full_ci_gates",
+    "compute_brier_score",
+    "compute_citation_precision_recall",
     "compute_classification_metrics",
+    "compute_ece",
+    "evaluate_benchmark_v2",
     "evaluate_benign_clauses",
     "evaluate_fixtures",
     "evaluate_nuanced_contracts",
     "evaluate_reconciliation_pairs",
+    "format_benchmark_v2_markdown",
     "format_full_eval_markdown",
     "format_markdown_report",
     "run_full_eval",
+    "wilson_ci",
 ]
 
 

@@ -9,13 +9,21 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from evals.generate_benchmark_v2 import MANIFEST_PATH  # noqa: E402
 from evals.run_eval import (  # noqa: E402
+    bootstrap_f1_ci,
     check_full_ci_gates,
+    compute_brier_score,
+    compute_citation_precision_recall,
     compute_classification_metrics,
+    compute_ece,
+    evaluate_benchmark_v2,
     evaluate_nuanced_contracts,
     evaluate_reconciliation_pairs,
+    format_benchmark_v2_markdown,
     format_full_eval_markdown,
     run_full_eval,
+    wilson_ci,
 )
 
 
@@ -68,3 +76,70 @@ async def test_full_eval_bundle_and_markdown_output() -> None:
     assert "Single-Doc Risk Classification" in md
     assert "Cross-Document Reconciliation" in md
     assert "Nuanced Semantic Misses" in md
+
+
+def test_statistical_calibration_and_ci_helpers() -> None:
+    lo, hi = wilson_ci(85, 100)
+    assert 0.76 <= lo <= 0.78
+    assert 0.90 <= hi <= 0.92
+    assert wilson_ci(0, 0) == (0.0, 0.0)
+
+    f1_lo, f1_hi = bootstrap_f1_ci([(1, 0, 0)] * 8 + [(0, 1, 1)] * 2)
+    assert 0.0 <= f1_lo <= f1_hi <= 1.0
+
+    brier = compute_brier_score([0.9, 0.8, 0.2, 0.1], [1, 1, 0, 0])
+    assert brier == 0.025
+
+    ece, bins = compute_ece([0.95, 0.95, 0.15, 0.15], [1, 0, 0, 0], n_bins=10)
+    assert len(bins) == 10
+    assert sum(b.count for b in bins) == 4
+    assert bins[9].count == 2
+    assert bins[1].count == 2
+    assert ece > 0.0
+
+    cit_p, cit_r = compute_citation_precision_recall(
+        [(True, True), (True, True), (False, True), (True, False)],
+        total_expected=4,
+    )
+    assert cit_p == round(2 / 3, 4)
+    assert cit_r == 0.5
+
+
+def test_benchmark_v2_manifest_has_120_cases_and_disjoint_templates() -> None:
+    import json
+
+    manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    cases = manifest["cases"]
+    assert len(cases) == 120
+
+    by_split: dict[str, set[str]] = {"dev": set(), "calibration": set(), "holdout": set()}
+    split_counts = {"dev": 0, "calibration": 0, "holdout": 0}
+    for c in cases:
+        s = c["split"]
+        split_counts[s] += 1
+        by_split[s].add(c["template_family"])
+
+    assert split_counts == {"dev": 20, "calibration": 30, "holdout": 70}
+    # Strictly disjoint template families across dev, calibration, and holdout
+    assert by_split["dev"].isdisjoint(by_split["calibration"])
+    assert by_split["dev"].isdisjoint(by_split["holdout"])
+    assert by_split["calibration"].isdisjoint(by_split["holdout"])
+
+
+@pytest.mark.asyncio
+async def test_benchmark_v2_dev_split_runs_cleanly_with_mock(tmp_path: Path) -> None:
+    ckpt = tmp_path / "v2_dev_ckpt.jsonl"
+    metrics = await evaluate_benchmark_v2(
+        provider="mock",
+        split="dev",
+        checkpoint_file=ckpt,
+    )
+    assert metrics.total_cases == 20
+    assert metrics.discrepancy_f1 >= 0.90
+    assert metrics.false_positive_rate == 0.0
+    assert metrics.abstention_accuracy == 1.0
+    assert ckpt.exists()
+    assert len(ckpt.read_text(encoding="utf-8").splitlines()) == 20
+    md = format_benchmark_v2_markdown(metrics)
+    assert "10-Bin Confidence Calibration Breakdown" in md
+    assert "`n_bin`" in md
