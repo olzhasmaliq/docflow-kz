@@ -36,7 +36,7 @@ from docflow_kz.schemas import (
     VendorLookupResult,
 )
 from docflow_kz.security.injection import scan_prompt_injection
-from docflow_kz.security.pii import redact_pii
+from docflow_kz.security.pii import redact_extracted_document, redact_pii
 
 
 class PipelineState(TypedDict, total=False):
@@ -64,8 +64,9 @@ class PipelineState(TypedDict, total=False):
     started_at: float
 
 
-# Transient in-flight PDF payloads keyed by document_id; never stored in checkpoint state.
+# Transient in-flight raw payloads keyed by document_id; never stored in checkpoint state.
 _TRANSIENT_PDF_BYTES: dict[str, bytes] = {}
+_TRANSIENT_RAW_TEXT: dict[str, str] = {}
 
 
 def _extract_node(state: PipelineState) -> dict[str, Any]:
@@ -79,7 +80,9 @@ def _extract_node(state: PipelineState) -> dict[str, Any]:
     findings = list(state.get("findings", []))
 
     try:
-        extracted = extract_pdf_bytes(pdf_bytes, filename=filename)
+        raw_extracted = extract_pdf_bytes(pdf_bytes, filename=filename)
+        _TRANSIENT_RAW_TEXT[doc_id] = raw_extracted.full_text
+        extracted, pii_masked_count = redact_extracted_document(raw_extracted)
         parsed = parse_structured_invoice(extracted)
     except Exception as exc:
         duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
@@ -132,6 +135,8 @@ def _extract_node(state: PipelineState) -> dict[str, Any]:
     return {
         "extracted": extracted,
         "parsed": parsed,
+        "redacted_text": extracted.full_text,
+        "pii_masked_count": pii_masked_count,
         "tool_trace": trace,
     }
 
@@ -143,28 +148,30 @@ def _route_after_extract(state: PipelineState) -> str:
 
 
 def _security_node(state: PipelineState) -> dict[str, Any]:
+    doc_id = state["document_id"]
     extracted = state["extracted"]
     started = time.perf_counter()
-    pii_result = redact_pii(extracted.full_text)
-    injection_result = scan_prompt_injection(extracted.full_text)
+    raw_text = _TRANSIENT_RAW_TEXT.pop(doc_id, extracted.full_text)
+    pii_masked_count = int(state.get("pii_masked_count", 0))
+    injection_result = scan_prompt_injection(raw_text)
     hidden_findings = list(extracted.hidden_text_findings)
     duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
 
     findings = list(state.get("findings", []))
-    if pii_result.masked_count > 0:
+    if pii_masked_count > 0:
         findings.append(
             Finding(
                 code="PII_MASKED",
                 severity=Severity.INFO,
                 message=(
-                    f"Redacted {pii_result.masked_count} sensitive PII token(s) "
-                    "before any LLM processing."
+                    f"Redacted {pii_masked_count} sensitive PII token(s) "
+                    "before any LLM processing or persistence."
                 ),
             )
         )
 
     matched_rules = list(injection_result.matched_rules)
-    snippets = list(injection_result.snippets)
+    snippets = [redact_pii(s).redacted_text for s in injection_result.snippets]
     for hidden in hidden_findings:
         matched_rules.append(f"hidden_pdf_text:{hidden.reason}")
         snippets.append(hidden.text)
@@ -191,7 +198,7 @@ def _security_node(state: PipelineState) -> dict[str, Any]:
             ok=not detected,
             duration_ms=duration_ms,
             summary=(
-                f"pii_masked={pii_result.masked_count}, "
+                f"pii_masked={pii_masked_count}, "
                 f"injection_detected={detected}, "
                 f"hidden_text={len(hidden_findings)}, "
                 f"risk_score={risk_score}"
@@ -200,8 +207,8 @@ def _security_node(state: PipelineState) -> dict[str, Any]:
     )
 
     return {
-        "redacted_text": pii_result.redacted_text,
-        "pii_masked_count": pii_result.masked_count,
+        "redacted_text": extracted.full_text,
+        "pii_masked_count": pii_masked_count,
         "injection_detected": detected,
         "injection_rules": matched_rules,
         "injection_snippets": snippets,
@@ -622,6 +629,7 @@ async def run_document_pipeline(
         )
     finally:
         _TRANSIENT_PDF_BYTES.pop(doc_id, None)
+        _TRANSIENT_RAW_TEXT.pop(doc_id, None)
     total_latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
     extracted = final_state["extracted"]
 

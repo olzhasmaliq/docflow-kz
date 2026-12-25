@@ -18,7 +18,12 @@ from docflow_kz.agent.llm import LLMFailClosedError
 from docflow_kz.api.main import create_app
 from docflow_kz.config import settings
 from docflow_kz.db import models as db_models
-from docflow_kz.db.models import DecisionEventRow
+from docflow_kz.db.models import (
+    DecisionEventRow,
+    DocumentAuditRow,
+    LangGraphCheckpointRow,
+    LangGraphCheckpointWriteRow,
+)
 from docflow_kz.db.seed import seed_database
 from docflow_kz.mcp_server.server import (
     lookup_vendor_bin,
@@ -705,3 +710,87 @@ async def test_concurrent_decisions_enforce_unique_constraint_and_expose_decisio
         assert events[0]["document_id"] == doc_id
         assert events[0]["reviewer"] in {"alice_cfo", "bob_auditor"}
         assert events[0]["previous_status"] == DocumentStatus.PENDING_REVIEW.value
+
+
+@pytest.mark.asyncio
+async def test_no_raw_pii_persisted_in_audit_records_checkpoints_or_api(tmp_path: Path):
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'pii_at_rest.db'}"
+    await seed_database(db_url)
+    app = create_app(db_url=db_url, provider="mock", dev_mode=True)
+
+    raw_iin = "900105300128"
+    raw_iban = "KZ86 125K ZT50 0410 0100"
+    raw_amex = "3782 822463 10005"
+    raw_visa = "4242-4242-4242-4242"
+
+    # Embed PII in vendor/buyer/line-item/clause lines (including a risky clause that gets cited!)
+    pdf_bytes = _make_ascii_pdf(
+        [
+            "INVOICE # INV-PII-AT-REST-01",
+            "Date: 2026-12-25",
+            f"Vendor: SteppeTech Service LLP (contact {raw_iin})",
+            "BIN: 240140000101",
+            f"Buyer: Client Corp (IBAN {raw_iban})",
+            f"1. Card terminal {raw_amex} setup | qty=1 | price=100000.00 | total=100000.00",
+            "Subtotal: 100000.00",
+            "VAT (12%): 12000.00",
+            "Grand total: 112000.00",
+            f"Clause: Unilateral penalty of 5% per day; backup card {raw_visa}.",
+        ]
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        ing = await client.post(
+            "/documents/ingest",
+            files={"file": ("pii_doc.pdf", pdf_bytes, "application/pdf")},
+        )
+        assert ing.status_code == 200
+        doc_id = ing.json()["document_id"]
+        assert ing.json()["pii_masked_count"] == 4
+        assert ing.json()["parsed"]["vendor_bin"] == "240140000101"
+
+        fetched = await client.get(f"/documents/{doc_id}")
+        assert fetched.status_code == 200
+        api_text = fetched.text
+
+    factory = db_models.get_session_factory(db_url)
+    async with factory() as session:
+        audit_row = await session.get(DocumentAuditRow, doc_id)
+        assert audit_row is not None
+        cp_rows = list(
+            (
+                await session.execute(
+                    select(LangGraphCheckpointRow).where(
+                        LangGraphCheckpointRow.thread_id == doc_id
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        write_rows = list(
+            (
+                await session.execute(
+                    select(LangGraphCheckpointWriteRow).where(
+                        LangGraphCheckpointWriteRow.thread_id == doc_id
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+    assert len(cp_rows) >= 1
+    assert doc_id not in agent_graph._TRANSIENT_RAW_TEXT
+
+    for secret in (raw_iin, raw_iban, raw_amex, raw_visa):
+        assert secret not in api_text
+        assert secret not in audit_row.payload_json
+        secret_bytes = secret.encode("utf-8")
+        for cp in cp_rows:
+            assert secret_bytes not in cp.checkpoint_blob
+            assert secret_bytes not in cp.metadata_blob
+        for wr in write_rows:
+            assert secret_bytes not in wr.value_blob

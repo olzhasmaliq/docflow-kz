@@ -3,7 +3,13 @@ from __future__ import annotations
 import re
 from datetime import date
 
-from docflow_kz.schemas import PIIMatch, PIIRedactionResult
+from docflow_kz.schemas import (
+    ExtractedDocument,
+    ExtractedPage,
+    HiddenTextFinding,
+    PIIMatch,
+    PIIRedactionResult,
+)
 
 _IBAN_RE = re.compile(r"(?<![0-9A-Za-z])KZ(?:[ -]?[0-9A-Z]){18}(?![0-9A-Za-z])")
 _CARD_RE = re.compile(r"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)")
@@ -176,3 +182,52 @@ def redact_pii(text: str) -> PIIRedactionResult:
         matches=matches,
         masked_count=len(matches),
     )
+
+
+def redact_extracted_document(doc: ExtractedDocument) -> tuple[ExtractedDocument, int]:
+    """Return a PII-redacted copy of ExtractedDocument and the count of masked text tokens.
+
+    Preserves 1-to-1 line numbering so page:line citations remain accurate, and preserves
+    corporate KZ BINs and invoice financial numbers for downstream parsing/math verification.
+    """
+    all_lines = [line for page in doc.pages for line in page.lines]
+    joined = "\n".join(all_lines)
+    full_result = redact_pii(joined)
+    redacted_all_lines = full_result.redacted_text.split("\n") if all_lines else []
+
+    redacted_pages: list[ExtractedPage] = []
+    offset = 0
+    for page in doc.pages:
+        line_count = len(page.lines)
+        page_lines = redacted_all_lines[offset : offset + line_count]
+        offset += line_count
+        redacted_tables = [
+            [[redact_pii(cell).redacted_text for cell in row] for row in table]
+            for table in page.tables
+        ]
+        redacted_pages.append(
+            ExtractedPage(
+                page=page.page,
+                lines=page_lines,
+                tables=redacted_tables,
+            )
+        )
+
+    redacted_hidden = [
+        HiddenTextFinding(
+            page=item.page,
+            reason=item.reason,
+            text=redact_pii(item.text).redacted_text,
+        )
+        for item in doc.hidden_text_findings
+    ]
+
+    redacted_doc = ExtractedDocument(
+        filename=doc.filename,
+        sha256=doc.sha256,
+        page_count=doc.page_count,
+        full_text=full_result.redacted_text,
+        pages=redacted_pages,
+        hidden_text_findings=redacted_hidden,
+    )
+    return redacted_doc, full_result.masked_count
