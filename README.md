@@ -77,11 +77,12 @@ When a framework agreement lacks an extractable rate card and ceiling amount (or
 
 ## Per-Stage Verified Evaluation
 
-All reported numbers below are measured directly from reproducible evaluation scripts—zero extrapolated or fabricated LLM scores:
+All reported numbers below are measured directly from reproducible evaluation runs—including a **live Google Colab Tesla T4 (`15360 MiB`) run of `ollama:qwen2.5:7b-instruct`** (`2026-12-25`, `$0.0000` API cost):
+- **Live multi-model comparison:** [`evals/results/model_comparison.md`](evals/results/model_comparison.md)
 - **Retrieval benchmark:** [`evals/results/retrieval_eval.md`](evals/results/retrieval_eval.md) (`uv run python evals/eval_retrieval.py`)
 - **Per-stage offline baseline:** [`evals/results/mock_baseline_eval.md`](evals/results/mock_baseline_eval.md) (`uv run python evals/run_eval.py --provider mock --ci-gate`)
-- **Failure breakdown & live LLM protocol:** [`evals/ERROR_ANALYSIS.md`](evals/ERROR_ANALYSIS.md)
-- **One-click live LLM run (free T4 GPU):** [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/olzhasmaliq/docflow-kz/blob/main/notebooks/ollama_colab_benchmark.ipynb) (`ollama:qwen2.5:7b-instruct` vs `mock`)
+- **Failure breakdown & prompt-tuning uplift:** [`evals/ERROR_ANALYSIS.md`](evals/ERROR_ANALYSIS.md)
+- **Reproduce on free Colab T4:** [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/olzhasmaliq/docflow-kz/blob/main/notebooks/ollama_colab_benchmark.ipynb)
 
 ### 1. Policy Retrieval Benchmark (28 KZ Policies, 28 Paraphrased RU/KZ/EN Queries)
 
@@ -91,19 +92,20 @@ All reported numbers below are measured directly from reproducible evaluation sc
 | `char_3gram_only` | **`0.9643`** | **`1.0000`** | **`0.9821`** | 0.511 ms | 0.573 ms | **0** |
 | `fusion_rrf` (prod default) | `0.9286` | `0.9643` | `0.9464` | 0.542 ms | 0.615 ms | 1 |
 
-### 2. End-to-End Per-Stage Pipeline (`--provider mock` Deterministic Baseline)
+### 2. Multi-Model End-to-End Comparison (`mock` vs Live Colab Tesla T4 `qwen2.5:7b-instruct`)
 
-| Stage / Suite | Measured Metrics (`--provider mock`) | Latency (`p50` / `p95`) | CI Gate |
-| :--- | :--- | ---: | :--- |
-| **Synthetic Deterministic** (30 `fpdf2` PDFs) | BIN `1.0000` · Items `1.0000` · Math `1.0000` · Vendor `1.0000` · PII `1.0000` · Injection `1.0000` · F1 `1.0000` | `78.64` / `113.71 ms` | `== 1.0000` / `>= 0.95` |
-| **Held-Out Generator** (12 ReportLab PDFs) | BIN `1.0000` · Items `1.0000` · Math `1.0000` · Vendor `1.0000` · PII `1.0000` · Injection `1.0000` · F1 `1.0000` | `59.58` / `117.24 ms` | `== 1.0000` / `>= 0.95` |
-| **Cross-Doc Reconciliation** (6 Contract ↔ AVR pairs) | `discrepancy_f1=1.0000` · `dual_citation_rate=1.0000` · `abstention_accuracy=1.0000` | `18.41` / `26.03 ms` | `F1 >= 0.90`, `Dual >= 0.90`, `Abstain == 1.0` |
-| **Benign Contract Clauses** (45 RU/KZ/EN clauses) | `false_positive_rate=0.0000` (`0/45`) | — | `== 0.0000` |
-| **Nuanced Semantic Risks** (6 contracts: 4 risks + 2 hard neg) | `Precision=0.0000` · `Recall=0.0000` (`0/4`) · `F1=0.0000` · `FPR=0.0000` (`0/2`) | — | Informational for `mock`; live target via [Colab T4](notebooks/ollama_colab_benchmark.ipynb) |
+| Target | Synthetic (30) | Held-Out (12) | Extraction (BIN/Items) | Retrieval MRR@3 | Nuanced Risk F1 (6 docs) | Reconciliation F1 (6 pairs) | Dual-Citation % | Benign FPR (45) | p95 Latency | $/1k docs |
+| :--- | :---: | :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `mock` (rule-based stub, not an LLM) | 30/30 | 12/12 | 1.00/1.00 | `0.9464` | `0.0000` (0/4) | `1.0000` | `100.0%` | `0.0000` | 382.2 ms | `$0.0000` |
+| `ollama:qwen2.5:7b-instruct` (T4 Run 1, pre-fix) | 29/30\* | 12/12 | 1.00/1.00 | `0.9464` | `0.7500` (3/4) | `0.6667` | `100.0%` | `0.0000` | 3553.9 ms | `$0.0000` |
+| `ollama:qwen2.5:7b-instruct` (T4 Run 2, post-fix) | **30/30** | **12/12** | **1.00/1.00** | `0.9464` | **`0.8889`** (**4/4** R) | **`0.7143`** | `88.9%` | **`0.0000`** | 4271.1 ms | `$0.0000` |
+
+\*Run 1 `clean_01.pdf` hit a cold-start weight-load timeout on T4 and failed closed cleanly (`FAILED_CLOSED`); adding a 1-token warmup in [`notebooks/ollama_colab_benchmark.ipynb`](notebooks/ollama_colab_benchmark.ipynb) resolved this (`30/30` in Run 2).
 
 ### Key Empirical Findings
-1. **Character 3-grams outperform naive RRF on inflected Russian/Kazakh queries (`Q-16` miss):** On query `Q-16` (*"Цена в тенге автоматически индексируется при росте курса доллара США более чем на 2%"* → `POL-016`), `char_3gram_only` achieved `Recall@3 = 1.0000` / `MRR@3 = 0.9821` by matching Russian morphological stems (`индексируется` ↔ `индексация`, `курса` ↔ `курсу`), while `fusion_rrf` ranked `POL-016` below 3 policies that matched common prepositions (`при`, `на`, `более`) in the unweighted lexical leg. Full diagnosis in [`evals/ERROR_ANALYSIS.md`](evals/ERROR_ANALYSIS.md).
-2. **Deterministic `1.0000` on synthetic invoices hides a `0/4` semantic recall ceiling:** On [`evals/reconciliation/nuanced_ground_truth.json`](evals/reconciliation/nuanced_ground_truth.json) (unilateral price modification `POL-007`, hidden IP retention `POL-010`, foreign LCIA arbitration `POL-011`, unauthorized subcontracting + conflicting payment terms `POL-009`), the unhacked `--provider mock` stub misses all 4 risks (`Recall = 0.0000`, `FPR = 0.0000` on 2 hard-negative safe contracts). This proves why real LLM evaluation (`evals/compare_models.py`) is necessary rather than trusting synthetic mock scores.
+1. **Real LLM semantic uplift (`0.0000` → `0.7500` → `0.8889` Nuanced Risk F1):** On [`evals/reconciliation/nuanced_ground_truth.json`](evals/reconciliation/nuanced_ground_truth.json) (unilateral price modification, hidden IP retention, foreign LCIA arbitration, unauthorized subcontracting + conflicting payment terms), `mock` caught `0/4` risks (`F1 = 0.0000`). Live `qwen2.5:7b-instruct` caught `3/4` on Run 1 (`F1 = 0.7500`), and after grounding `_SYSTEM_PROMPT` on the retrieved 28-clause policy snippets (`4c68452`), reached **`4/4` recall (`F1 = 0.8889`)** with only 1 remaining hard-negative FP (`nuanced_05` Russian 0.1%/day penalty capped at 5%).
+2. **Real 7B reconciliation failure modes exposed (`0.6667` → `0.7143` F1):** Run 1 revealed policy-ID echoing (`POL-021`/`POL-022` emitted on clean pairs); filtering policy-ID echoes in Run 2 lifted Reconciliation F1 to `0.7143` and exposed **example-code anchoring + absence-as-conflict hallucination** (the 7B model flagged `PAYMENT_TERM_CONFLICT` simply because Form R-1 AVRs omit contract payment-day clauses). Full breakdown in [`evals/ERROR_ANALYSIS.md`](evals/ERROR_ANALYSIS.md).
+3. **Character 3-grams beat naive RRF on inflected Russian/Kazakh queries (`Q-16` miss):** On `Q-16` (FX indexation → `POL-016`), `char_3gram_only` achieved `Recall@3 = 1.0000` / `MRR@3 = 0.9821` by matching inflected stems (`индексируется` ↔ `индексация`), whereas `fusion_rrf` (`0.9643 / 0.9464`) lost a rank to unweighted preposition overlap (`при`, `на`, `более`).
 
 ---
 

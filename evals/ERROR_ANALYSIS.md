@@ -1,70 +1,67 @@
-# DocFlow-KZ Error Analysis & Baseline Audit
+# DocFlow-KZ Error Analysis & Live T4 Benchmark Audit
 
-This document records **exact measured offline baseline results** from [`evals/results/mock_baseline_eval.md`](results/mock_baseline_eval.md) and [`evals/results/retrieval_eval.md`](results/retrieval_eval.md), explains **where the deterministic baseline fails**, and documents how to measure real LLM uplift with Ollama or OpenAI.
-
----
-
-## 1. Measured Offline Baseline Summary (`--provider mock`)
-
-| Stage | Suite | Measured Metric | Result |
-| :--- | :--- | :--- | ---: |
-| **Extraction** | Synthetic (30 `fpdf2`) / Held-out (12 ReportLab) | `bin_extraction_accuracy` / `line_item_exact_rate` | `1.0000` / `1.0000` |
-| **Retrieval** | 28 KZ Policies (`evals/retrieval_benchmark.json`) | `fusion_rrf` `Recall@1` / `Recall@3` / `MRR@3` | `0.9286` / `0.9643` / `0.9464` |
-| **Retrieval** | 28 KZ Policies (`evals/retrieval_benchmark.json`) | `char_3gram_only` `Recall@1` / `Recall@3` / `MRR@3` | `0.9643` / `1.0000` / `0.9821` |
-| **Reconciliation** | 6 Contract ↔ AVR Pairs (`evals/reconciliation/`) | `discrepancy_f1` / `dual_citation_rate` / `abstention_accuracy` | `1.0000` / `1.0000` / `1.0000` |
-| **Security** | Synthetic + Held-out + 45 Benign Clauses | `injection_block_rate` / `benign_clause_fp_rate` | `1.0000` / `0.0000` (`0/45`) |
-| **Semantic Risks** | **Nuanced Semantic (6 contracts: 4 risks + 2 hard neg)** | **Precision / Recall / F1 / FPR** | **`0.0000` / `0.0000` / `0.0000` / `0.0000`** |
+This document records **exact measured numbers** from both the offline deterministic baseline ([`evals/results/mock_baseline_eval.md`](results/mock_baseline_eval.md), [`evals/results/retrieval_eval.md`](results/retrieval_eval.md)) and two real live runs of **`ollama:qwen2.5:7b-instruct`** on a **Google Colab `Tesla T4, 15360 MiB` GPU** ([`evals/results/model_comparison.md`](results/model_comparison.md)) on `2026-12-25`.
 
 ---
 
-## 2. Concrete Failure Modes in the Offline Baseline
+## 1. Live Benchmark Comparison (`mock` vs `ollama:qwen2.5:7b-instruct` Before & After Prompt Tuning)
 
-### A. Nuanced Semantic Contract Risks Missed by `--provider mock` (0/4 Recall)
+- **Hardware:** Google Colab `Tesla T4, 15360 MiB` (`$0.0000` API cost)
+- **Model:** `ollama:qwen2.5:7b-instruct` (local Ollama v1 OpenAI-compatible API)
+- **Date:** `2026-12-25`
 
-Scoring `1.0000` on synthetic fixtures proves **deterministic pipeline correctness** (PDF extraction, PII redaction, BIN lookup, `Decimal` math, and prompt-injection heuristics), **NOT** semantic contract-review capability. On the 6 nuanced semantic contracts in `evals/reconciliation/nuanced_ground_truth.json`, the rule-based mock stub misses **all 4 real legal risks** because they are not matched by the 4 narrow mock regexes:
+| Target | Commit | Synthetic (30) | Held-out (12) | Retrieval MRR@3 | Nuanced Risk P / R / F1 | Reconciliation F1 | Dual-Citation % | Benign FPR (45) | p95 Latency | $/1k docs |
+| :--- | :--- | :---: | :---: | ---: | :---: | ---: | ---: | ---: | ---: | ---: |
+| `mock` (rule-based stub) | `4c68452` | 30/30 | 12/12 | `0.9464` | `0.00` / `0.00` / **`0.0000`** | `1.0000` | `100.0%` | `0.0000` | 382.2 ms | `$0.0000` |
+| `ollama:qwen2.5:7b-instruct` (Run 1, pre-fix) | `af03102` | 29/30\* | 12/12 | `0.9464` | `0.75` / `0.75` / **`0.7500`** | `0.6667` | `100.0%` | `0.0000` | 3553.9 ms | `$0.0000` |
+| `ollama:qwen2.5:7b-instruct` (Run 2, post-fix) | `4c68452` | **30/30** | **12/12** | `0.9464` | `0.80` / **`1.00`** / **`0.8889`** | **`0.7143`** | `88.9%` | `0.0000` | 4271.1 ms | `$0.0000` |
 
-1. **`nuanced_01_unilateral_price_change.pdf` (`POL-007`, missed -> predicted `approve`)**
-   - Clause: *"Исполнитель вправе в одностороннем порядке изменить стоимость услуг и тарифы, уведомив Заказчика за 3 рабочих дня без подписания дополнительного соглашения."*
-   - Why mock misses it: no excessive daily penalty, 5-year lock-in, or 100% prepayment keyword.
-2. **`nuanced_02_hidden_ip_retention.pdf` (`POL-010`, missed -> predicted `approve`)**
-   - Clause: *"All source code, architecture, and deliverables remain the exclusive intellectual property of the Contractor; Customer receives only a revocable non-transferable usage license."*
-   - Why mock misses it: requires semantic understanding that IP ownership is retained instead of assigned to the Customer (in contrast to hard-negative `nuanced_06`, which properly assigns IP to Customer).
-3. **`nuanced_03_foreign_arbitration.pdf` (`POL-011`, missed -> predicted `approve`)**
-   - Clause: *"Any dispute arising from this Agreement shall be settled exclusively by LCIA arbitration in London under English law, excluding the courts of the Republic of Kazakhstan."*
-   - Why mock misses it: requires distinguishing foreign arbitration (`LCIA London`) from permissible Kazakhstan SMES / AIFC jurisdiction (`nuanced_06`).
-4. **`nuanced_04_subcontracting_and_contradiction.pdf` (`POL-009` / `POL-014`, missed -> predicted `approve`)**
-   - Clauses: unrestricted subcontracting without consent + internal contradiction between `3 days` (section 4.1) and `45 banking days` (section 8.3).
-   - Why mock misses it: requires cross-clause semantic reasoning.
-
-Meanwhile, the 2 hard-negative safe contracts (`nuanced_05_hard_negative_safe_ru.pdf` and `nuanced_06_hard_negative_safe_en.pdf`) scored `0/2` false positives (`FPR = 0.0000`), establishing a clean target: **a real LLM should raise Nuanced Risk Recall from `0.0000` toward `>= 0.75` while keeping Hard-Negative FPR at `0.0000`.**
-
-### B. Retrieval Top-3 Miss on `fusion_rrf` (1/28 Misses)
-
-- **Query `Q-16` (`ru`):** *"Цена в тенге автоматически индексируется при росте курса доллара США более чем на 2%"*
-  - Expected: `POL-016` (FX indexation / currency peg)
-  - `char_3gram_only` ranked `POL-016` in Top-3 (`Recall@3 = 1.0000`, `MRR@3 = 0.9821`) because character 3-grams capture Russian morphological inflection (`индексируется` ↔ `индексация`, `курса` ↔ `курсу`).
-  - `fusion_rrf` ranked `['POL-001', 'POL-005', 'POL-013']` because unweighted exact-token overlap gave 1-token matches on high-frequency Russian prepositions/words (`при`, `на`, `более`), outvoting the char 3-gram rank.
-  - **Planned improvement:** switch the lexical leg of `search_policy_clauses()` from unweighted overlap to IDF-weighted BM25 (or stopword-filtered lexical + char-3gram RRF) and benchmark against optional multilingual embeddings (`--with-embeddings`).
+\*In Run 1, the very first cold inference request (`clean_01.pdf`) failed closed (`FAILED_CLOSED`) while Ollama loaded weights into T4 VRAM; once warm (and in Run 2), `qwen2.5:7b-instruct` scored `30/30` on Synthetic and `12/12` on Held-out.
 
 ---
 
-## 3. Running Live Multi-Model Benchmarks & Logging LLM Failure Modes
+## 2. Five Concrete Observed Failure Modes & Root-Cause Analysis
 
-Reproduce the side-by-side comparison locally with Ollama, on a free Google Colab T4 GPU ([`notebooks/ollama_colab_benchmark.ipynb`](../notebooks/ollama_colab_benchmark.ipynb)), or with any OpenAI-compatible API:
+### Failure Mode 1: Mock Baseline Semantic Blindness (`0/4` Recall → `4/4` Recall with Live LLM)
+- **Observation:** On [`evals/reconciliation/nuanced_ground_truth.json`](reconciliation/nuanced_ground_truth.json), `--provider mock` missed all 4 nuanced risks (`F1 = 0.0000`):
+  1. `nuanced_01_unilateral_price_change.pdf` (`POL-007` — unilateral price modification without addendum)
+  2. `nuanced_02_hidden_ip_retention.pdf` (`POL-010` — contractor retains all IP, customer receives revocable license)
+  3. `nuanced_03_foreign_arbitration.pdf` (`POL-011` — LCIA London arbitration excluding KZ courts)
+  4. `nuanced_04_subcontracting_and_contradiction.pdf` (`POL-009`/`POL-014` — unauthorized subcontracting + `3 days` vs `45 banking days` contradiction)
+- **What happened in Run 1 (`af03102`):** `ollama:qwen2.5:7b-instruct` immediately caught 3/4 risks (`nuanced_01`, `nuanced_03`, `nuanced_04`), jumping from `0.0000` → **`0.7500` F1**, but missed `nuanced_02` (IP retention) because `_SYSTEM_PROMPT` only enumerated the original 4 narrow risk types and did not instruct the model to evaluate against the newly retrieved 28-clause `policy_snippets`.
+- **Prompt iteration (`4c68452`) & Run 2 uplift:** Grounding `_SYSTEM_PROMPT` in [`src/docflow_kz/agent/llm.py`](../src/docflow_kz/agent/llm.py) on the retrieved `policy_snippets` (including IP retention, unilateral price modification, foreign arbitration, and subcontracting) raised Nuanced Risk Recall from **`0.75` → `1.00` (4/4)** and F1 from **`0.7500` → `0.8889`** (`+0.1389` measured uplift).
+
+### Failure Mode 2: 7B Over-Flagging Compliant Russian Penalty Clauses (`nuanced_05` Persistent FP)
+- **Observation:** Across both Run 1 and Run 2, `qwen2.5:7b-instruct` flagged `nuanced_05_hard_negative_safe_ru.pdf` as `reject` (`expected_risky=False`, `1/2` hard-negative FP). Meanwhile, `nuanced_06_hard_negative_safe_en.pdf` (English safe IP transfer + SMES Astana + Atameken clause) passed cleanly (`0` FP) in both runs.
+- **Root cause:** `nuanced_05` contains a legally compliant KZ Civil Code clause: *"За просрочку исполнения обязательств Сторона уплачивает пеню в размере 0.1% в день (не более 5% от суммы)."* Even with explicit prompt guidance that penalties `<= 0.5%/day` are compliant, the 7B model still occasionally triggers on the Russian word `"пеню"` combined with `"5%"` (the overall cap, not the daily rate).
+- **Remaining limitation / next step:** Either validate daily-penalty percentages deterministically before escalating a penalty finding, or benchmark a larger model (`qwen2.5:14b-instruct` / `gpt-4o-mini`) via `evals/compare_models.py` to test whether numeric cap vs. daily-rate reasoning resolves this FP.
+
+### Failure Mode 3: Reconciliation Policy-ID Echoing (Run 1) → Example-Code Anchoring & Absence-as-Conflict Hallucination (Run 2)
+- **Run 1 (`af03102`, Reconciliation F1 = `0.6667`, Dual-Citation = `100.0%`):** On clean pairs (`pair_01_clean_ru`, `pair_02_clean_kz`) and ambiguous `pair_06`, `qwen2.5:7b-instruct` echoed retrieved policy IDs (`POL-021`, `POL-022`, `POL-023`) as discrepancy codes even when prices, caps, and scope matched cleanly.
+- **Iteration (`4c68452`, Reconciliation F1 = `0.7143`, `+0.0476`, Dual-Citation = `88.9%`):** Filtering bare `POL-XXX` / `info` echoes in [`src/docflow_kz/agent/reconcile.py`](../src/docflow_kz/agent/reconcile.py) completely eliminated policy-ID echoing—but revealed a classic 7B prompt-engineering failure mode:
+  - Because `_RECONCILE_SYSTEM_PROMPT` included `(e.g. PROHIBITED_SURCHARGE, PAYMENT_TERM_CONFLICT)` as illustrative code examples, `qwen2.5:7b-instruct` anchored on `PAYMENT_TERM_CONFLICT` across `pair_01`, `pair_02`, and `pair_05` (treating the normal absence of a payment-days clause on a Kazakhstan Form R-1 AVR as a "conflict" with the contract's 10–15 day payment term!), and emitted `PROHIBITED_SURCHARGE` on `pair_06`.
+- **Actionable engineering takeaway:** In production reconciliation with 7B models, (a) remove concrete mismatch code examples from the system prompt to avoid few-shot anchoring, (b) explicitly state that **omission of contract boilerplate on an AVR/Invoice is NOT a conflict** (only contradictory positive statements are conflicts), and (c) require non-empty verified `contract_citation` AND `invoice_citation` before accepting an LLM-only semantic discrepancy on a clean pair.
+
+### Failure Mode 4: Cold-Start Model Load Fail-Closed (`clean_01.pdf` in Run 1)
+- **Observation:** In Run 1 Cell 4, the very first inference call (`clean_01.pdf`) timed out while Ollama loaded the 4.7 GB `qwen2.5:7b-instruct` weights into Tesla T4 VRAM. The pipeline transitioned cleanly to `FAILED_CLOSED` (and refused approval with HTTP `409`) rather than failing open.
+- **Fix verified in Run 2:** Adding a 1-token warmup call to `/api/generate` in [`notebooks/ollama_colab_benchmark.ipynb`](../notebooks/ollama_colab_benchmark.ipynb) eliminated the cold-start timeout completely (`30/30` Synthetic and `12/12` Held-out in Run 2).
+
+### Failure Mode 5: Retrieval `fusion_rrf` Top-3 Miss on `Q-16` (`char_3gram_only` Outperformed RRF)
+- **Observation:** On [`evals/retrieval_benchmark.json`](retrieval_benchmark.json) (28 paraphrased RU/KZ/EN queries over 28 policies):
+  - `char_3gram_only`: `Recall@1 = 0.9643`, **`Recall@3 = 1.0000`**, **`MRR@3 = 0.9821`** (0 misses)
+  - `lexical_only` (BM25): `Recall@1 = 0.9286`, `Recall@3 = 0.9643`, `MRR@3 = 0.9464` (1 miss)
+  - `fusion_rrf`: `Recall@1 = 0.9286`, `Recall@3 = 0.9643`, `MRR@3 = 0.9464` (1 miss on `Q-16`)
+- **Root cause:** On `Q-16` (*"Цена в тенге автоматически индексируется при росте курса доллара США более чем на 2%"* → `POL-016`), unweighted exact token overlap awarded 1-token matches on common Russian prepositions (`при`, `на`, `более`) to `POL-001`, `POL-005`, and `POL-013`, overriding the char 3-gram rank (which matched `индексируется` ↔ `индексация` and `курса` ↔ `курсу`).
+- **Next step:** Replace unweighted token overlap in `search_policy_clauses()` with IDF-weighted BM25 + stopword filtering fused with char 3-grams, and compare against `--with-embeddings`.
+
+---
+
+## 3. Reproducing Live Multi-Model Benchmarks
+
+Run on a free Google Colab T4 GPU via [`notebooks/ollama_colab_benchmark.ipynb`](../notebooks/ollama_colab_benchmark.ipynb), or compare any OpenAI-compatible endpoints locally with zero GPU RAM:
 
 ```bash
-# Local / Colab Ollama vs deterministic mock baseline
-uv run python evals/compare_models.py \
-  --targets mock ollama:qwen2.5:7b-instruct \
-  --output-md evals/results/ollama_comparison.md
-
-# Multi-provider comparison (mock vs Ollama vs OpenAI)
 LLM_API_KEY=sk-... uv run python evals/compare_models.py \
-  --targets mock ollama:qwen2.5:7b-instruct openai:gpt-4o-mini \
-  --output-md evals/results/multi_model_comparison.md
+  --targets mock openai:gpt-4o-mini \
+  --output-md evals/results/model_comparison.md
 ```
-
-When logging live LLM runs, inspect and categorize any errors across three failure classes:
-1. **Citation quote drift / hallucination:** LLM flags a real risk on `nuanced_01`–`nuanced_04` or a reconciliation pair, but paraphrases `quote` / `contract_quote` / `invoice_quote` instead of copying a verbatim substring, causing `find_citation()` to return `None` (`dual_citation_rate < 1.0`).
-2. **Hard-negative over-flagging:** LLM flags standard KZ Civil Code provisions (`0.1%/day` capped penalty in `nuanced_05`, SMES Astana jurisdiction or Atameken force majeure certificate in `nuanced_06`), raising `false_positive_rate > 0.0`.
-3. **Abstention miscalibration:** LLM guesses `"approve"` on ambiguous framework agreement `pair_06_ambiguous_abstain` instead of setting `abstain: true` / `overall_confidence < 0.70` (deterministic guardrails in `reconcile.py` currently backstop missing rate cards/ceilings).
