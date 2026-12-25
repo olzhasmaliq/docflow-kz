@@ -23,7 +23,7 @@ class Settings(BaseSettings):
     docflow_dev_mode: bool = False  # Must be explicitly set (=1) to run without API_AUTH_TOKEN
     llm_timeout_seconds: float = 20.0
     telegram_bot_token: str = ""
-    telegram_reviewer_chat_id: str = ""
+    telegram_reviewer_chat_id: str = ""  # Comma-separated chat IDs; required unless dev mode
     api_base_url: str = "http://localhost:8000"
 
 

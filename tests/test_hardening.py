@@ -794,3 +794,119 @@ async def test_no_raw_pii_persisted_in_audit_records_checkpoints_or_api(tmp_path
             assert secret_bytes not in cp.metadata_blob
         for wr in write_rows:
             assert secret_bytes not in wr.value_blob
+
+
+@pytest.mark.asyncio
+async def test_telegram_bot_enforces_allowlist_size_cap_and_payload_alignment(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from aiogram.types import Message
+
+    from docflow_kz.bot import telegram_hitl
+
+    # 1. Refuses startup without allowlist unless DOCFLOW_DEV_MODE=1
+    monkeypatch.setattr(settings, "telegram_bot_token", "123456:fake-token")
+    monkeypatch.setattr(settings, "telegram_reviewer_chat_id", "")
+    monkeypatch.setattr(settings, "docflow_dev_mode", False)
+    with pytest.raises(RuntimeError, match="TELEGRAM_REVIEWER_CHAT_ID"):
+        await telegram_hitl.run_bot()
+
+    # Configure allowlist with two chat IDs
+    monkeypatch.setattr(settings, "telegram_reviewer_chat_id", "1001, -2002")
+    monkeypatch.setattr(settings, "max_upload_bytes", 1024)
+    monkeypatch.setattr(settings, "api_auth_token", "bot-api-token")
+    assert telegram_hitl.parse_allowed_chat_ids("1001, -2002") == {1001, -2002}
+
+    dp = telegram_hitl.create_dispatcher()
+    doc_handler = dp.message.handlers[1].callback
+    decide_handler = dp.callback_query.handlers[0].callback
+
+    # 2. Unauthorized chat is rejected without downloading or calling API
+    unauth_msg = SimpleNamespace(
+        chat=SimpleNamespace(id=9999),
+        document=SimpleNamespace(file_name="clean.pdf", file_size=100),
+        answer=AsyncMock(),
+    )
+    fake_bot = SimpleNamespace(download=AsyncMock())
+    await doc_handler(unauth_msg, fake_bot)
+    fake_bot.download.assert_not_awaited()
+    assert "Unauthorized" in unauth_msg.answer.await_args.args[0]
+
+    # 3. Oversized document is rejected before bot.download()
+    big_msg = SimpleNamespace(
+        chat=SimpleNamespace(id=1001),
+        document=SimpleNamespace(file_name="huge.pdf", file_size=2048),
+        answer=AsyncMock(),
+    )
+    await doc_handler(big_msg, fake_bot)
+    fake_bot.download.assert_not_awaited()
+    assert "1024" in big_msg.answer.await_args.args[0]
+
+    # 4. Unauthorized callback is rejected without calling API
+    unauth_cb = SimpleNamespace(
+        data="approve:doc-1",
+        from_user=SimpleNamespace(id=9999, username="stranger"),
+        message=SimpleNamespace(chat=SimpleNamespace(id=9999)),
+        answer=AsyncMock(),
+    )
+    await decide_handler(unauth_cb)
+    assert "Unauthorized" in unauth_cb.answer.await_args.args[0]
+
+    # 5. Authorized callback omits dead 'reviewer' field and displays API reviewer_note
+    captured_payload: dict[str, object] = {}
+
+    class _FakeResponse:
+        status_code = 200
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, object]:
+            return {
+                "document_id": "doc-42",
+                "filename": "clean_01.pdf",
+                "status": "approved",
+                "recommended_action": "approve",
+                "reviewer_note": (
+                    "[token:abcdef123456] Submitted via Telegram HITL (tg:@cfo_user)"
+                ),
+            }
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args) -> None:
+            return None
+
+        async def post(self, url: str, *, headers=None, json=None):
+            captured_payload["url"] = url
+            captured_payload["headers"] = headers
+            captured_payload["json"] = json
+            return _FakeResponse()
+
+    fake_message = MagicMock(spec=Message)
+    fake_message.chat = SimpleNamespace(id=1001)
+    fake_message.edit_text = AsyncMock()
+    auth_cb = SimpleNamespace(
+        data="approve:doc-42",
+        from_user=SimpleNamespace(id=1001, username="cfo_user"),
+        message=fake_message,
+        answer=AsyncMock(),
+    )
+    with patch("docflow_kz.bot.telegram_hitl.httpx.AsyncClient", _FakeAsyncClient):
+        await decide_handler(auth_cb)
+
+    sent_json = captured_payload["json"]
+    assert isinstance(sent_json, dict)
+    assert "reviewer" not in sent_json
+    assert sent_json["decision"] == "approve"
+    assert "tg:@cfo_user" in str(sent_json["note"])
+    edited_text = fake_message.edit_text.await_args.args[0]
+    assert "[token:abcdef123456] Submitted via Telegram HITL (tg:@cfo_user)" in edited_text
