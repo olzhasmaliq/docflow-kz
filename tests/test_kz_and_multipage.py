@@ -116,7 +116,7 @@ async def test_multipage_pdf_cites_page_2_risky_clause(tmp_path: Path):
 async def test_concurrent_api_ingests_succeed_cleanly(tmp_path: Path):
     db_url = f"sqlite+aiosqlite:///{tmp_path / 'concurrent.db'}"
     await seed_database(db_url)
-    app = create_app(db_url=db_url, provider="mock")
+    app = create_app(db_url=db_url, provider="mock", dev_mode=True)
     fixtures = Path(__file__).resolve().parent.parent / "evals" / "fixtures"
     files = [
         ("clean_01.pdf", (fixtures / "clean_01.pdf").read_bytes()),

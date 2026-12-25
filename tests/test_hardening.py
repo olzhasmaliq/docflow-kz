@@ -9,6 +9,7 @@ import httpx
 import pytest
 from fastmcp import Client
 from fpdf import FPDF
+from sqlalchemy import select
 
 from docflow_kz.agent import graph as agent_graph
 from docflow_kz.agent.graph import get_checkpoint_state, run_document_pipeline
@@ -16,6 +17,7 @@ from docflow_kz.agent.llm import LLMFailClosedError
 from docflow_kz.api.main import create_app
 from docflow_kz.config import settings
 from docflow_kz.db import models as db_models
+from docflow_kz.db.models import DecisionEventRow
 from docflow_kz.db.seed import seed_database
 from docflow_kz.mcp_server.server import (
     lookup_vendor_bin,
@@ -77,7 +79,7 @@ async def test_hybrid_rrf_policy_retrieval_russian_morphology(tmp_path: Path):
 async def test_corrupt_pdf_fails_closed_without_500(tmp_path: Path):
     db_url = f"sqlite+aiosqlite:///{tmp_path / 'corrupt.db'}"
     await seed_database(db_url)
-    app = create_app(db_url=db_url, provider="mock")
+    app = create_app(db_url=db_url, provider="mock", dev_mode=True)
 
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
@@ -126,7 +128,7 @@ async def test_llm_timeout_fails_closed(tmp_path: Path):
 async def test_reviewer_ui_and_checkpoint_endpoint(tmp_path: Path):
     db_url = f"sqlite+aiosqlite:///{tmp_path / 'ui.db'}"
     await seed_database(db_url)
-    app = create_app(db_url=db_url, provider="mock")
+    app = create_app(db_url=db_url, provider="mock", dev_mode=True)
     clean_bytes = (FIXTURES_DIR / "clean_01.pdf").read_bytes()
 
     async with httpx.AsyncClient(
@@ -184,7 +186,7 @@ async def test_shared_engine_reuse_and_clean_disposal(tmp_path: Path):
 @pytest.mark.asyncio
 async def test_fastapi_lifespan_seeds_and_disposes_engine(tmp_path: Path):
     db_url = f"sqlite+aiosqlite:///{tmp_path / 'lifespan.db'}"
-    app = create_app(db_url=db_url, provider="mock")
+    app = create_app(db_url=db_url, provider="mock", dev_mode=True)
 
     async with app.router.lifespan_context(app):
         assert db_models.is_db_seeded(db_url)
@@ -217,7 +219,7 @@ async def test_checkpoint_does_not_persist_raw_pdf_bytes_and_survives_restart(tm
     assert snapshot.values.get("filename") == "clean_01.pdf"
 
     # Also verify via a fresh FastAPI app instance
-    restarted_app = create_app(db_url=db_url, provider="mock")
+    restarted_app = create_app(db_url=db_url, provider="mock", dev_mode=True)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=restarted_app), base_url="http://test"
     ) as client:
@@ -233,7 +235,7 @@ async def test_checkpoint_does_not_persist_raw_pdf_bytes_and_survives_restart(tm
 async def test_upload_exceeding_max_bytes_returns_413(tmp_path: Path):
     db_url = f"sqlite+aiosqlite:///{tmp_path / 'limit.db'}"
     await seed_database(db_url)
-    app = create_app(db_url=db_url, provider="mock", max_upload_bytes=1024)
+    app = create_app(db_url=db_url, provider="mock", dev_mode=True, max_upload_bytes=1024)
 
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
@@ -439,3 +441,114 @@ async def test_unparseable_table_with_valid_bin_fails_closed(tmp_path: Path):
     )
     assert rec_zero.status == DocumentStatus.FAILED_CLOSED
     assert any(f.code == "PARSE_INCOMPLETE" for f in rec_zero.findings)
+
+
+@pytest.mark.asyncio
+async def test_startup_refuses_without_auth_token_unless_dev_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'no_auth_start.db'}"
+    monkeypatch.setattr(settings, "api_auth_token", "")
+    monkeypatch.setattr(settings, "api_reviewer_tokens", "")
+    monkeypatch.setattr(settings, "docflow_dev_mode", False)
+
+    app = create_app(db_url=db_url, provider="mock")
+    with pytest.raises(RuntimeError, match="DOCFLOW_DEV_MODE=1"):
+        async with app.router.lifespan_context(app):
+            pass
+
+    # Even without lifespan, every data endpoint returns 401 when not in dev mode
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        assert (await client.get("/documents")).status_code == 401
+        assert (await client.get("/documents/nonexistent")).status_code == 401
+        assert (await client.get("/documents/nonexistent/checkpoint")).status_code == 401
+        assert (
+            await client.post(
+                "/approvals/nonexistent/decide",
+                json={"decision": "approve", "note": "attempt"},
+            )
+        ).status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_all_document_endpoints_require_auth_and_enforce_immutable_audit_trail(
+    tmp_path: Path,
+):
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'audit_trail.db'}"
+    await seed_database(db_url)
+    app = create_app(
+        db_url=db_url,
+        provider="mock",
+        reviewer_tokens={"tok-alice": "alice_cfo", "tok-bob": "bob_auditor"},
+    )
+    clean_bytes = (FIXTURES_DIR / "clean_01.pdf").read_bytes()
+    alice_headers = {"Authorization": "Bearer tok-alice"}
+    bob_headers = {"X-API-Key": "tok-bob"}
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        # All GET endpoints reject missing token with 401 and bad token with 403
+        assert (await client.get("/documents")).status_code == 401
+        assert (await client.get("/documents", headers={"X-API-Key": "bad"})).status_code == 403
+
+        ing = await client.post(
+            "/documents/ingest",
+            headers=alice_headers,
+            files={"file": ("clean_01.pdf", clean_bytes, "application/pdf")},
+        )
+        assert ing.status_code == 200
+        doc_id = ing.json()["document_id"]
+
+        # GET /documents, GET /documents/{id}, GET /documents/{id}/checkpoint enforce 401/403/200
+        for path in ("/documents", f"/documents/{doc_id}", f"/documents/{doc_id}/checkpoint"):
+            assert (await client.get(path)).status_code == 401
+            bad_res = await client.get(path, headers={"Authorization": "Bearer bad"})
+            assert bad_res.status_code == 403
+            assert (await client.get(path, headers=alice_headers)).status_code == 200
+
+        # Attempt to spoof reviewer in JSON body: server MUST ignore body and use token mapping
+        decide_1 = await client.post(
+            f"/approvals/{doc_id}/decide",
+            headers=alice_headers,
+            json={
+                "decision": "approve",
+                "reviewer": "forged_ceo",
+                "note": "Checked totals",
+            },
+        )
+        assert decide_1.status_code == 200
+        body_1 = decide_1.json()
+        assert body_1["status"] == DocumentStatus.APPROVED.value
+        assert "[alice_cfo]" in body_1["reviewer_note"]
+        assert "forged_ceo" not in body_1["reviewer_note"]
+
+        # Second decision MUST return 409 and leave decision_events unchanged
+        decide_2 = await client.post(
+            f"/approvals/{doc_id}/decide",
+            headers=bob_headers,
+            json={"decision": "reject", "note": "Trying to overwrite"},
+        )
+        assert decide_2.status_code == 409
+
+    # Verify append-only decision_events row in DB
+    factory = db_models.get_session_factory(db_url)
+    async with factory() as session:
+        events = list(
+            (
+                await session.execute(
+                    select(DecisionEventRow).where(DecisionEventRow.document_id == doc_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert len(events) == 1
+    assert events[0].reviewer == "alice_cfo"
+    assert events[0].decision == "approve"
+    assert events[0].note == "Checked totals"
+    assert events[0].previous_status == DocumentStatus.PENDING_REVIEW.value
+    assert events[0].timestamp is not None

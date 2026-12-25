@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import hashlib
 import hmac
+import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse
@@ -11,16 +14,56 @@ from sqlalchemy import desc, select
 from docflow_kz.agent.graph import get_checkpoint_state, run_document_pipeline
 from docflow_kz.api.ui import REVIEWER_UI_HTML
 from docflow_kz.config import settings
-from docflow_kz.db.models import DocumentAuditRow, dispose_engine, get_session_factory
+from docflow_kz.db.models import (
+    DecisionEventRow,
+    DocumentAuditRow,
+    dispose_engine,
+    get_session_factory,
+)
 from docflow_kz.db.seed import seed_database
 from docflow_kz.schemas import DecisionRequest, DocumentAuditRecord, DocumentStatus
 
 _MAX_LIST_LIMIT = 50
 _UPLOAD_CHUNK_BYTES = 65_536
+_FINAL_STATUSES = {DocumentStatus.APPROVED, DocumentStatus.REJECTED}
 
 
 def _row_to_record(row: DocumentAuditRow) -> DocumentAuditRecord:
     return DocumentAuditRecord.model_validate_json(row.payload_json)
+
+
+def _token_reviewer_label(token: str) -> str:
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()[:12]
+    return f"token:{digest}"
+
+
+def _parse_reviewer_tokens(raw: str) -> dict[str, str]:
+    """Parse API_REVIEWER_TOKENS ('alice:tok1,bob:tok2' or JSON {tok: reviewer}) -> {tok: name}."""
+    cleaned = raw.strip()
+    if not cleaned:
+        return {}
+    if cleaned.startswith("{"):
+        parsed = json.loads(cleaned)
+        if not isinstance(parsed, dict):
+            raise ValueError(
+                "API_REVIEWER_TOKENS JSON must be an object mapping token -> reviewer."
+            )
+        return {
+            str(tok).strip(): str(name).strip()
+            for tok, name in parsed.items()
+            if str(tok).strip() and str(name).strip()
+        }
+    mapping: dict[str, str] = {}
+    for entry in cleaned.split(","):
+        part = entry.strip()
+        if not part or ":" not in part:
+            continue
+        reviewer, _, token = part.partition(":")
+        reviewer = reviewer.strip()
+        token = token.strip()
+        if reviewer and token:
+            mapping[token] = reviewer
+    return mapping
 
 
 def _extract_request_token(request: Request) -> tuple[bool, str]:
@@ -57,18 +100,47 @@ def create_app(
     db_url: str | None = None,
     provider: str | None = None,
     api_auth_token: str | None = None,
+    reviewer_tokens: dict[str, str] | None = None,
+    dev_mode: bool | None = None,
     max_upload_bytes: int | None = None,
 ) -> FastAPI:
     active_db_url = db_url or settings.database_url
     active_provider = (provider or settings.llm_provider).strip().lower()
 
-    def _require_write_auth(request: Request) -> None:
-        expected = (
+    def _resolve_auth_config() -> tuple[bool, dict[str, str]]:
+        is_dev = dev_mode if dev_mode is not None else settings.docflow_dev_mode
+        token_map: dict[str, str] = {}
+        if reviewer_tokens is not None:
+            for tok, name in reviewer_tokens.items():
+                if tok.strip() and name.strip():
+                    token_map[tok.strip()] = name.strip()
+        else:
+            token_map.update(_parse_reviewer_tokens(settings.api_reviewer_tokens))
+
+        primary = (
             api_auth_token if api_auth_token is not None else settings.api_auth_token
         ).strip()
-        if not expected:
-            return
+        if primary and primary not in token_map:
+            token_map[primary] = _token_reviewer_label(primary)
+        return is_dev, token_map
+
+    def _require_auth(request: Request) -> str:
+        """Authenticate request and return server-derived reviewer identity."""
+        is_dev, token_map = _resolve_auth_config()
         present, provided = _extract_request_token(request)
+
+        if not token_map:
+            if is_dev:
+                return "dev_reviewer"
+            raise HTTPException(
+                status_code=401,
+                detail=(
+                    "Authentication required. Configure API_AUTH_TOKEN or explicitly "
+                    "enable DOCFLOW_DEV_MODE=1."
+                ),
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
         if not present:
             raise HTTPException(
                 status_code=401,
@@ -78,11 +150,22 @@ def create_app(
                 ),
                 headers={"WWW-Authenticate": "Bearer"},
             )
-        if not provided or not hmac.compare_digest(provided, expected):
-            raise HTTPException(status_code=403, detail="Invalid API authentication token.")
+
+        if provided:
+            for expected_token, reviewer_id in token_map.items():
+                if hmac.compare_digest(provided, expected_token):
+                    return reviewer_id
+
+        raise HTTPException(status_code=403, detail="Invalid API authentication token.")
 
     @asynccontextmanager
     async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
+        is_dev, token_map = _resolve_auth_config()
+        if not token_map and not is_dev:
+            raise RuntimeError(
+                "Refusing to start without authentication: set API_AUTH_TOKEN "
+                "(or API_REVIEWER_TOKENS), or set DOCFLOW_DEV_MODE=1 explicitly for local dev."
+            )
         app_instance.state.session_factory = get_session_factory(active_db_url)
         await seed_database(active_db_url, session_factory=app_instance.state.session_factory)
         try:
@@ -117,7 +200,7 @@ def create_app(
     @application.post(
         "/documents/ingest",
         response_model=DocumentAuditRecord,
-        dependencies=[Depends(_require_write_auth)],
+        dependencies=[Depends(_require_auth)],
     )
     async def ingest_document(file: UploadFile = File(...)) -> DocumentAuditRecord:  # noqa: B008
         filename = file.filename or "upload.pdf"
@@ -151,7 +234,11 @@ def create_app(
 
         return record
 
-    @application.get("/documents", response_model=list[DocumentAuditRecord])
+    @application.get(
+        "/documents",
+        response_model=list[DocumentAuditRecord],
+        dependencies=[Depends(_require_auth)],
+    )
     async def list_documents() -> list[DocumentAuditRecord]:
         session_factory = application.state.session_factory
         async with session_factory() as session:
@@ -164,7 +251,11 @@ def create_app(
             rows = result.scalars().all()
         return [_row_to_record(row) for row in rows]
 
-    @application.get("/documents/{document_id}", response_model=DocumentAuditRecord)
+    @application.get(
+        "/documents/{document_id}",
+        response_model=DocumentAuditRecord,
+        dependencies=[Depends(_require_auth)],
+    )
     async def get_document(document_id: str) -> DocumentAuditRecord:
         session_factory = application.state.session_factory
         async with session_factory() as session:
@@ -173,7 +264,10 @@ def create_app(
             raise HTTPException(status_code=404, detail="Document not found.")
         return _row_to_record(row)
 
-    @application.get("/documents/{document_id}/checkpoint")
+    @application.get(
+        "/documents/{document_id}/checkpoint",
+        dependencies=[Depends(_require_auth)],
+    )
     async def get_document_checkpoint(document_id: str) -> dict[str, object]:
         state = await get_checkpoint_state(document_id, db_url=active_db_url)
         if state is None:
@@ -183,11 +277,11 @@ def create_app(
     @application.post(
         "/approvals/{document_id}/decide",
         response_model=DocumentAuditRecord,
-        dependencies=[Depends(_require_write_auth)],
     )
     async def decide_document(
         document_id: str,
         payload: DecisionRequest,
+        reviewer: str = Depends(_require_auth),  # noqa: B008
     ) -> DocumentAuditRecord:
         session_factory = application.state.session_factory
         async with session_factory() as session:
@@ -196,6 +290,24 @@ def create_app(
                 raise HTTPException(status_code=404, detail="Document not found.")
 
             record = _row_to_record(row)
+
+            # Allow only one final decision per document; never overwrite prior decisions.
+            existing_event = (
+                await session.execute(
+                    select(DecisionEventRow.id)
+                    .where(DecisionEventRow.document_id == document_id)
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if record.status in _FINAL_STATUSES or existing_event is not None:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"Document already has a final decision ('{record.status.value}'); "
+                        "audit history is append-only."
+                    ),
+                )
+
             if payload.decision == "approve" and record.status in {
                 DocumentStatus.BLOCKED_SECURITY,
                 DocumentStatus.FAILED_CLOSED,
@@ -208,18 +320,29 @@ def create_app(
                     ),
                 )
 
+            previous_status = record.status.value
             new_status = (
                 DocumentStatus.APPROVED
                 if payload.decision == "approve"
                 else DocumentStatus.REJECTED
             )
-            note_prefix = f"[{payload.reviewer}]"
+            note_prefix = f"[{reviewer}]"
             full_note = f"{note_prefix} {payload.note}".strip()
             updated = record.model_copy(
                 update={
                     "status": new_status,
                     "reviewer_note": full_note,
                 }
+            )
+            session.add(
+                DecisionEventRow(
+                    document_id=document_id,
+                    reviewer=reviewer,
+                    decision=payload.decision,
+                    note=payload.note,
+                    previous_status=previous_status,
+                    timestamp=datetime.now(UTC),
+                )
             )
             row.status = new_status.value
             row.payload_json = updated.model_dump_json()

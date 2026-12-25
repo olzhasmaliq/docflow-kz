@@ -61,6 +61,24 @@ class DocumentAuditRow(Base):
     )
 
 
+class DecisionEventRow(Base):
+    """Append-only audit trail of human approval/rejection decisions."""
+
+    __tablename__ = "decision_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    document_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    reviewer: Mapped[str] = mapped_column(String(128), nullable=False)
+    decision: Mapped[str] = mapped_column(String(32), nullable=False)
+    note: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    previous_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    timestamp: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utc_now,
+    )
+
+
 class LangGraphCheckpointRow(Base):
     __tablename__ = "langgraph_checkpoints"
 

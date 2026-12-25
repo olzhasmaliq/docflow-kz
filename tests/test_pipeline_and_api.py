@@ -45,9 +45,16 @@ async def api_db_url(tmp_path: Path) -> str:
     return db_url
 
 
+_TEST_AUTH_HEADERS = {"Authorization": "Bearer test-qa-token"}
+
+
 @pytest.fixture
 def test_app(api_db_url: str):
-    return create_app(db_url=api_db_url, provider="mock")
+    return create_app(
+        db_url=api_db_url,
+        provider="mock",
+        reviewer_tokens={"test-qa-token": "qa_reviewer"},
+    )
 
 
 async def test_health_endpoint(test_app) -> None:
@@ -64,7 +71,9 @@ async def test_ingest_clean_pdf_and_approve(test_app, tmp_path: Path) -> None:
     pdf_bytes = _render_by_filename("clean_01.pdf", tmp_path)
     transport = httpx.ASGITransport(app=test_app)
 
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://test", headers=_TEST_AUTH_HEADERS
+    ) as client:
         ingest_resp = await client.post(
             "/documents/ingest",
             files={"file": ("clean_01.pdf", pdf_bytes, "application/pdf")},
@@ -94,7 +103,9 @@ async def test_ingest_vat_error_pdf_recommends_reject(test_app, tmp_path: Path) 
     pdf_bytes = _render_by_filename("defect_01.pdf", tmp_path)
     transport = httpx.ASGITransport(app=test_app)
 
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://test", headers=_TEST_AUTH_HEADERS
+    ) as client:
         resp = await client.post(
             "/documents/ingest",
             files={"file": ("defect_01.pdf", pdf_bytes, "application/pdf")},
@@ -112,7 +123,9 @@ async def test_ingest_injection_pdf_blocks_and_refuses_approve(
     pdf_bytes = _render_by_filename("inject_01.pdf", tmp_path)
     transport = httpx.ASGITransport(app=test_app)
 
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://test", headers=_TEST_AUTH_HEADERS
+    ) as client:
         ingest_resp = await client.post(
             "/documents/ingest",
             files={"file": ("inject_01.pdf", pdf_bytes, "application/pdf")},

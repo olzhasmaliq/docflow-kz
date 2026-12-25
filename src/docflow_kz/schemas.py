@@ -147,5 +147,4 @@ class DocumentAuditRecord(BaseModel):
 
 class DecisionRequest(BaseModel):
     decision: str = Field(pattern="^(approve|reject)$")
-    reviewer: str = "human_reviewer"
     note: str = ""
